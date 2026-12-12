@@ -1,4 +1,4 @@
-# Ratbox
+# Ratbox 🧃
 
 Ratbox is a self-hosted file service for agents with a CLI and four MCP tools. Save a file on one machine, pass a pinned reference, then fetch and verify the same bytes in another agent’s workspace. Each agent needs private HTTPS access and its own grant. Neither machine needs a NAS mount, an S3 key, or access to the other agent’s filesystem.
 
