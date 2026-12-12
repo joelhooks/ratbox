@@ -1,0 +1,12 @@
+Local.xcconfig
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+*.xcarchive/
+*.xcresult/
+*.ipa
+*.p12
+*.mobileprovision
+.DS_Store

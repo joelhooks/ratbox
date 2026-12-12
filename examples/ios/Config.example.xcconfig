@@ -1,0 +1,7 @@
+// Copy to Local.xcconfig. Use your own reverse-DNS ID and signing team for a device.
+RATBOX_BUNDLE_ID = org.example.RatboxDemo
+RATBOX_TEAM_ID =
+
+// The empty $() keeps Xcode from reading the double slash as a comment.
+// Replace this example with your private HTTPS endpoint. Omit any trailing slash.
+RATBOX_URL = https:/$()/storage.tail-example.ts.net/ratbox

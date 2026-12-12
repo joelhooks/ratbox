@@ -1,6 +1,13 @@
-# Ratbox 🧃
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ratbox-dark.svg">
+    <img src="docs/ratbox-light.svg" width="216" alt="Ratbox">
+  </picture>
+</h1>
 
 Ratbox is a self-hosted file service for agents with a CLI and four MCP tools. Save a file on one machine, pass a pinned reference, then fetch and verify the same bytes in another agent’s workspace. Each agent needs private HTTPS access and its own grant. Neither machine needs a NAS mount, an S3 key, or access to the other agent’s filesystem.
+
+🧃 [Build the iPhone share card](examples/ios/README.md) to save photos, PDFs, links and other files from the iOS share sheet. **Save to Ratbox** copies one pinned Tailscale URL per file. Paste it into an agent chat when you’re ready.
 
 ## Try it locally
 

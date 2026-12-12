@@ -1,0 +1,67 @@
+name: Ratbox
+options:
+  deploymentTarget:
+    iOS: "17.0"
+configFiles:
+  Debug: Local.xcconfig
+  Release: Local.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: $(RATBOX_TEAM_ID)
+targets:
+  Ratbox:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Brand.xcassets
+    dependencies:
+      - target: RatboxShare
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RATBOX_BUNDLE_ID)
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  RatboxShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ShareExtension
+      - Brand.xcassets
+      - Client
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RATBOX_BUNDLE_ID).ratbox
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ShareExtension/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  RatboxTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - Client
+    dependencies:
+      - target: Ratbox
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RATBOX_BUNDLE_ID).tests
+        TARGETED_DEVICE_FAMILY: "1"
+schemes:
+  Ratbox:
+    build:
+      targets:
+        Ratbox: all
+    test:
+      targets:
+        - RatboxTests
