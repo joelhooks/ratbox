@@ -8,9 +8,10 @@ import {
   serviceToken,
   staticResolver,
 } from "@rat-king/mailbox-client/auth"
-import { Clock, Effect } from "effect"
+import { Clock, Context, Effect, Layer } from "effect"
 import { type ClientConfig, Grants, loadFile, type ServerConfig } from "./config.ts"
-import { fail } from "./errors.ts"
+import { Database } from "./database.ts"
+import { type Failure, fail, asFailure } from "./errors.ts"
 
 export type Operation = "read" | "reserve" | "part" | "finish" | "download"
 const nsid = (operation: Operation) => "app.ratbox." + operation
@@ -40,7 +41,7 @@ export const signer = Effect.fn("Ratbox.signer")(function* (config: ClientConfig
   })
 })
 export type Sign = Effect.Success<ReturnType<typeof signer>>
-export function authorizer(db: DatabaseSync, config: ServerConfig) {
+export function authorizer(db: DatabaseSync, config: Pick<ServerConfig, "grants" | "endpoint">) {
   const load = () => loadFile(Grants, config.grants, false)
   const requireGrant = (actor: string, write: boolean) => {
     const grants = load().filter((g) => g.document.id === actor)
@@ -62,7 +63,7 @@ export function authorizer(db: DatabaseSync, config: ServerConfig) {
     authorization: string | null,
     operation: Operation,
   ) {
-    const docs = load().map((grant) => grant.document)
+    const docs = yield* Effect.try({ try: () => load().map((grant) => grant.document), catch: asFailure })
     const claims = yield* authenticateClaims({
       audience: audience(config.endpoint),
       nsid: nsid(operation),
@@ -82,5 +83,29 @@ export function authorizer(db: DatabaseSync, config: ServerConfig) {
     })
     return claims.iss
   })
-  return { authenticate, requireGrant }
+  const requireWrite = Effect.fn("Ratbox.requireWrite")((actor: string) =>
+    Effect.try({ try: () => requireGrant(actor, true), catch: asFailure }),
+  )
+  return { authenticate, requireWrite }
 }
+
+export class Access extends Context.Service<
+  Access,
+  {
+    readonly authenticate: (
+      authorization: string | null,
+      operation: Operation,
+    ) => Effect.Effect<string, Failure>
+    readonly requireWrite: (actor: string) => Effect.Effect<void, Failure>
+  }
+>()("Ratbox/Access") {}
+
+export const accessLayer = (config: Pick<ServerConfig, "grants" | "endpoint">) =>
+  Layer.effect(
+    Access,
+    Effect.gen(function* () {
+      const db = yield* Database
+      yield* Effect.try({ try: () => loadFile(Grants, config.grants, false), catch: asFailure })
+      return Access.of(authorizer(db, config))
+    }),
+  )

@@ -1,3 +1,4 @@
+import metadata from "../package.json" with { type: "json" }
 import { realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
@@ -8,20 +9,21 @@ import { AgentApi, exposed, Hash } from "@ratbox/domain"
 import { Cause, Config, Console, Effect, Layer, Logger, Option } from "effect"
 import { Argument, CliOutput, Command, Flag } from "effect/cli"
 import { FetchHttpClient } from "effect/http"
-import { makeClient, GetInput, PutInput } from "./client.ts"
-import { ClientConfig, createClient, loadFile, loadServer, publicGrant } from "./config.ts"
-import { openDatabase, rebuild } from "./database.ts"
+import { AgentClient, clientLayer, GetInput, PutInput } from "./client.ts"
+import { ClientConfig, createClient, loadFile, loadServer, publicGrant, type ServerConfig } from "./config.ts"
+import { Database, databaseLayer, rebuild } from "./database.ts"
 import { grant, revoke } from "./enrollment.ts"
-import { asFailure, decode, fail, invalid } from "./errors.ts"
+import { asFailure, decode, fail, invalid, type Failure } from "./errors.ts"
 import { domainOutput, errorOutput, presenter, printResult } from "./output.ts"
 import { mcpLayer } from "./mcp.ts"
-import { makeObjects, type Objects } from "./objects.ts"
+import { objectStoreLayer } from "./objects.ts"
+import { ObjectStore } from "./storage/contract.ts"
+import { adapterNames, examples } from "./storage/config.ts"
 import { audit, snapshot, restore } from "./maintenance.ts"
-import type { ServerConfig } from "./config.ts"
 import { serve } from "./server.ts"
 
 process.umask(0o077)
-const version = "0.1.0"
+const { version } = metadata
 const args = process.argv.slice(2)
 const versionInfo = { version, renderErrors: false }
 const defaultFile = join(homedir(), ".config", "ratbox", "client.json")
@@ -47,7 +49,10 @@ const program = Effect.gen(function* () {
   const file = yield* config
   const print = printResult(invoked())
   const credentials = attempt(() => loadFile(ClientConfig, file))
-  const client = credentials.pipe(Effect.flatMap((value) => makeClient(value)))
+  const client = (root?: string) =>
+    Layer.unwrap(Effect.map(credentials, (value) => clientLayer(value, root))).pipe(
+      Layer.provide(FetchHttpClient.layer),
+    )
   const server = attempt(() => loadServer(file))
   const init = Command.make(
     "init",
@@ -63,10 +68,7 @@ const program = Effect.gen(function* () {
     credentials.pipe(Effect.flatMap((value) => print(publicGrant(value)))),
   ).pipe(Command.withDescription("Print the current public identity for enrollment."))
   const status = Command.make("status", {}, () =>
-    client.pipe(
-      Effect.flatMap((agent) => agent.status()),
-      Effect.flatMap(print),
-    ),
+    AgentClient.use((agent) => agent.status()).pipe(Effect.provide(client()), Effect.flatMap(print)),
   ).pipe(Command.withDescription("Check the current identity, object storage and indexing backlog."))
   const put = Command.make(
     "put",
@@ -92,8 +94,10 @@ const program = Effect.gen(function* () {
           ...(Option.isSome(replace) ? { replace: replace.value } : {}),
         }),
       )
-      const agent = yield* client
-      yield* print(yield* agent.put(values))
+      yield* AgentClient.use((agent) => agent.put(values)).pipe(
+        Effect.provide(client()),
+        Effect.flatMap(print),
+      )
     }),
   ).pipe(
     Command.withDescription(
@@ -109,8 +113,10 @@ const program = Effect.gen(function* () {
     },
     Effect.fn("Cli.get")(function* (input) {
       const values = yield* attempt(() => decode(GetInput, input))
-      const agent = yield* client
-      yield* print(yield* agent.get(values, input.overwrite))
+      yield* AgentClient.use((agent) => agent.get(values, input.overwrite)).pipe(
+        Effect.provide(client()),
+        Effect.flatMap(print),
+      )
     }),
   ).pipe(
     Command.withDescription(
@@ -131,8 +137,7 @@ const program = Effect.gen(function* () {
         }
         return path
       })
-      const agent = yield* makeClient(yield* credentials, root)
-      return yield* Layer.launch(mcpLayer(agent))
+      return yield* Layer.launch(mcpLayer.pipe(Layer.provide(client(root))))
     }),
   ).pipe(
     Command.withDescription("Serve four agent tools on stdio, confined to --root for local file operations."),
@@ -140,33 +145,46 @@ const program = Effect.gen(function* () {
   const start = Command.make("serve", {}, () => server.pipe(Effect.flatMap(serve))).pipe(
     Command.withDescription("Serve Ratbox on loopback using a private server configuration."),
   )
-  const operator = Effect.fn("Cli.operator")(function* (
-    run: (config: ServerConfig, store: Objects) => Promise<unknown>,
-  ) {
-    const config = yield* server
-    const store = yield* Effect.acquireRelease(
-      attempt(() => makeObjects(config.store)),
-      (store) => Effect.sync(store.close),
-    )
-    yield* print(yield* Effect.tryPromise({ try: () => run(config, store), catch: asFailure }))
-  })
-  const bucket = Command.make("init-store", {}, () =>
-    operator(async (_, store) => {
-      await store.initialize()
-      return { ready: true }
+  const adapters = Command.make("adapters", {}, () =>
+    print({
+      adapters: adapterNames,
+      examples,
+      migration: "Use snapshot and restore with a fresh database and empty store.",
     }),
-  ).pipe(Command.withDescription("Initialize a dedicated S3 bucket using server configuration."))
+  ).pipe(
+    Command.withDescription(
+      "Show supported storage adapters and example store settings. Requires no configuration.",
+    ),
+  )
+  const operator = <A>(run: (config: ServerConfig) => Effect.Effect<A, Failure, ObjectStore>) =>
+    server.pipe(
+      Effect.flatMap((config) => run(config).pipe(Effect.provide(objectStoreLayer(config.store)))),
+      Effect.flatMap(print),
+    )
+  const initialize = Command.make("init-store", {}, () =>
+    operator(() =>
+      Effect.gen(function* () {
+        const store = yield* ObjectStore
+        yield* store.initialize()
+        return { ready: true, adapter: store.name }
+      }),
+    ),
+  ).pipe(
+    Command.withDescription(
+      "Prepare a private directory or SeaweedFS bucket, or check an existing cloud bucket.",
+    ),
+  )
   const reconcile = Command.make(
     "audit",
     { verify: Flag.Boolean("verify").pipe(Flag.withDefault(false)) },
-    ({ verify }) => operator((config, store) => audit(config, store, verify)),
+    ({ verify }) => operator((config) => audit(config, verify)),
   ).pipe(
     Command.withDescription(
       "Report missing, unpublished and unknown objects. --verify reads all committed bytes.",
     ),
   )
   const save = Command.make("snapshot", { to: Flag.String("to") }, ({ to }) =>
-    operator((config, store) => snapshot(config, store, resolve(to))),
+    operator((config) => snapshot(config, resolve(to))),
   ).pipe(
     Command.withDescription(
       "Save verified originals and a consistent database snapshot into a new private directory.",
@@ -176,28 +194,29 @@ const program = Effect.gen(function* () {
     "restore",
     { from: Flag.String("from"), manifest: Flag.String("manifest") },
     ({ from, manifest }) =>
-      operator((config, store) => restore(config, store, resolve(from), decode(Hash, manifest))),
+      operator((config) =>
+        attempt(() => decode(Hash, manifest)).pipe(
+          Effect.flatMap((expected) => restore(config, resolve(from), expected)),
+        ),
+      ),
   ).pipe(
     Command.withDescription(
       "Restore a trusted snapshot to a new database and empty store. Requires the manifest SHA-256.",
     ),
   )
-  const reindex = Command.make(
-    "reindex",
-    {},
-    Effect.fn("Cli.reindex")(function* () {
-      const database = (yield* server).database
-      const count = yield* attempt(() => {
-        const db = openDatabase(realpathSync(database))
-        try {
-          rebuild(db)
-          return db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n
-        } finally {
-          db.close()
-        }
-      })
-      yield* print({ queued: count })
-    }),
+  const reindex = Command.make("reindex", {}, () =>
+    operator((config) =>
+      attempt(() => realpathSync(config.database)).pipe(
+        Effect.flatMap((path) =>
+          Database.use((db) =>
+            attempt(() => {
+              rebuild(db)
+              return { queued: db.prepare("SELECT count(*) AS n FROM deliveries").get()?.n }
+            }),
+          ).pipe(Effect.provide(databaseLayer(path))),
+        ),
+      ),
+    ),
   ).pipe(Command.withDescription("Rebuild search on next start. Run only with the service stopped."))
   const enroll = Command.make(
     "grant",
@@ -231,7 +250,8 @@ const program = Effect.gen(function* () {
     init,
     who,
     start,
-    bucket,
+    adapters,
+    initialize,
     reindex,
     reconcile,
     save,
@@ -255,18 +275,20 @@ const program = Effect.gen(function* () {
         readCommand,
         versionInfo,
       )(args).pipe(
-        Effect.provide(Domain.protocolHttp("http://127.0.0.1/v1/rpc")),
-        Effect.provide(FetchHttpClient.layer),
+        Effect.provide(
+          Domain.protocolHttp("http://127.0.0.1/v1/rpc").pipe(Layer.provide(FetchHttpClient.layer)),
+        ),
       )
-    const agent = yield* client
+    const protocol = Layer.unwrap(
+      Effect.map(AgentClient, (agent) => Domain.protocolHttp(agent.rpcUrl).pipe(Layer.provide(agent.http))),
+    ).pipe(Layer.provide(client()))
     const base = yield* Console.Console
     return yield* Command.runWith(
       readCommand,
       versionInfo,
     )(args).pipe(
       Effect.provideService(Console.Console, domainOutput(invoked(), base)),
-      Effect.provide(Domain.protocolHttp(agent.rpcUrl)),
-      Effect.provide(agent.http),
+      Effect.provide(protocol),
     )
   }
   return yield* Command.runWith(root, versionInfo)(args)

@@ -52,12 +52,13 @@ it("rechecks the active grant and binds fresh signatures to service and operatio
     grants,
     database,
     port: 18000,
-    store: {
+    store: Schema.decodeUnknownSync(StoreConfig)({
+      adapter: "seaweedfs",
       endpoint: "http://localhost:8888",
       accessKeyId: "test",
       secretAccessKey: "unused",
       bucket: "test",
-    },
+    }),
   }
   let db = openDatabase(database)
   try {

@@ -1,16 +1,33 @@
+import { existsSync, statSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
 import { Published, splitRef } from "@ratbox/domain"
-import { Schema } from "effect"
+import { Context, Effect, Layer, Schema, Stream } from "effect"
+import { asFailure, fail } from "./errors.ts"
+import { ObjectStore } from "./storage/contract.ts"
 
 const createDocuments =
   "CREATE VIRTUAL TABLE docs USING fts5(name,body,position UNINDEXED,page UNINDEXED,tokenize='unicode61 remove_diacritics 2');"
 
 export function openDatabase(filename: string) {
   const db = new DatabaseSync(filename, { timeout: 5000 })
+  try {
+    initializeDatabase(db)
+    return db
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+function initializeDatabase(db: DatabaseSync) {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3)
+    throw new Error("Unsupported Ratbox database version")
+  if (version === 0 && db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get())
+    throw new Error("Expected a dedicated empty database")
   db.exec(
     "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY",
   )
-  const version = db.prepare("PRAGMA user_version").get()?.user_version
   if (version === 0) {
     transaction(db, () =>
       db.exec(`
@@ -53,11 +70,8 @@ export function openDatabase(filename: string) {
       PRAGMA user_version=1;
     `),
     )
-  } else if (version !== 1 && version !== 2) {
-    db.close()
-    throw new Error("Unsupported Ratbox database version")
   }
-  if (version !== 2) {
+  if (version === 0 || version === 1) {
     transaction(db, () =>
       db.exec(`
       ALTER TABLE deliveries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
@@ -66,7 +80,23 @@ export function openDatabase(filename: string) {
     `),
     )
   }
-  return db
+  if (version !== 3) {
+    transaction(db, () =>
+      db.exec(`
+      CREATE TABLE storage (singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding TEXT NOT NULL) STRICT;
+      CREATE TABLE sessions (upload TEXT PRIMARY KEY, session TEXT NOT NULL, remote TEXT NOT NULL) STRICT;
+      INSERT INTO sessions
+        SELECT id, json_extract(state,'$.uploadId'), json_extract(state,'$.uploadId')
+        FROM heads WHERE kind='Upload' AND json_extract(state,'$.uploadId') IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM events WHERE kind='DriveFile'
+              AND id=json_extract(heads.state,'$.reservation.fileId')
+              AND seq=json_extract(heads.state,'$.reservation.base')+1
+          );
+      PRAGMA user_version=3;
+    `),
+    )
+  }
 }
 
 export function workload(db: DatabaseSync) {
@@ -114,3 +144,75 @@ export function rebuild(db: DatabaseSync) {
   `),
   )
 }
+
+export class Database extends Context.Service<Database, DatabaseSync>()("Ratbox/Database") {}
+
+export const storeConflict = () =>
+  fail(
+    "RestoreConflict",
+    "This database and object store do not match. Use the original pair or restore a verified snapshot into a fresh pair.",
+  )
+
+export function checkBinding(db: DatabaseSync, binding: string) {
+  // Existing v1/v2 installations predate storage selection.
+  const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage'").get()
+  const row = exists && db.prepare("SELECT binding FROM storage WHERE singleton=1").get()
+  if (row && row.binding !== binding) throw storeConflict()
+  return !!row
+}
+
+export function bindStore(db: DatabaseSync, binding: string) {
+  db.prepare("INSERT INTO storage VALUES(1,?)").run(binding)
+}
+
+const databaseFailure = () => fail("Configuration", "Check the Ratbox database path, format and permissions.")
+
+export const databaseLayer = (path: string) =>
+  Layer.effect(
+    Database,
+    Effect.gen(function* () {
+      const store = yield* ObjectStore
+      const fresh = yield* Effect.try({
+        try: () => !existsSync(path) || statSync(path).size === 0,
+        catch: databaseFailure,
+      })
+      if (fresh && !(yield* store.empty())) return yield* storeConflict()
+      const db = yield* Effect.acquireRelease(
+        Effect.try({ try: () => new DatabaseSync(path, { timeout: 5000 }), catch: databaseFailure }),
+        (db) => Effect.sync(() => db.close()),
+      )
+      const bound = yield* Effect.try({ try: () => checkBinding(db, store.binding), catch: asFailure })
+      // Check an old, unbound ledger before making any schema changes. A bound
+      // ledger can always serve existing metadata while the provider is offline.
+      if (!fresh && !bound) {
+        const previous = yield* Effect.try({
+          try: () => {
+            const row = db
+              .prepare("SELECT event FROM events WHERE kind='DriveFile' ORDER BY position LIMIT 1")
+              .get()
+            return {
+              sample: row ? decodeEvent(row.event).key : undefined,
+              hasUploads: !!db.prepare("SELECT 1 FROM heads LIMIT 1").get(),
+            }
+          },
+          catch: databaseFailure,
+        })
+        if (previous.sample) {
+          if (!(yield* store.exists(previous.sample))) return yield* storeConflict()
+        } else if (previous.hasUploads) {
+          const owns = db.prepare("SELECT 1 FROM heads WHERE kind='Upload' AND id=?")
+          const requireOwned = (key: string) => (owns.get(key) ? Effect.void : Effect.fail(storeConflict()))
+          yield* Stream.runForEach(store.keys, requireOwned)
+          yield* Stream.runForEach(store.multipart, (session) => requireOwned(session.key))
+        } else if (!(yield* store.empty())) return yield* storeConflict()
+      }
+      yield* Effect.try({
+        try: () => {
+          initializeDatabase(db)
+          if (!bound) bindStore(db, store.binding)
+        },
+        catch: databaseFailure,
+      })
+      return db
+    }),
+  )

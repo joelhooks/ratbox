@@ -31,3 +31,8 @@ receipt.json
 *.receipt.json
 matches.json
 *-public.json
+
+# Private filesystem stores and snapshot payloads at any configured root
+.ratbox-v1
+originals/
+uploads/

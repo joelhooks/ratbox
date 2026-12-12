@@ -4,19 +4,35 @@ Ratbox is a self-hosted file service for agents with a CLI and four MCP tools. S
 
 ## Try it locally
 
-With Node 24.18 or later and pnpm 11.29.0, build the CLI from source.
+Start with Node 24.18 or later, pnpm 11.29.0 and a POSIX filesystem. The first demo runs two agents against a disposable local directory. It signs real CLI and MCP requests, interrupts an upload, restores the drive and compares the downloaded bytes. No cloud account, NAS, Docker or existing Rat King installation is needed.
 
 ```sh
 gh repo clone joelhooks/ratbox
 cd ratbox
 pnpm install --frozen-lockfile
-pnpm build
-pnpm ratbox --help
+pnpm demo:filesystem
+pnpm ratbox adapters
 ```
 
-On Linux x86-64, run `pnpm test:seaweed` to see two agents save, search, fetch and restore files. The test starts a temporary SeaweedFS instance on loopback and generates disposable identities. It needs OpenSSL, curl and tar. It works without a NAS, a tailnet or existing Rat King accounts. See [test requirements](#build-and-test) for parser dependencies and other platforms.
+### Change storage without changing the agents
 
-To run a persistent service, follow the [deployment guide](OPERATIONS.md#first-installation) and [enroll each agent](OPERATIONS.md#install-and-enroll). The GitHub repository contains the source and test fixtures. Your storage, data and credentials stay on your own machines.
+```sh
+pnpm demo:adapters
+```
+
+Watch the same pinned reference and SHA-256 appear on **filesystem → SeaweedFS → S3-compatible → filesystem**. The demo stops the service for each switch and restores a verified snapshot into a fresh destination. Both network targets are separate buckets on a disposable SeaweedFS instance. It also runs the SDK signing tests for AWS S3 and Cloudflare R2 with a local test transport. No cloud requests are made. See [build and test](#build-and-test) for requirements.
+
+Choose the `store` section of the private server configuration. The CLI, MCP tools and agent credentials work the same way on every backend.
+
+| `store.adapter` | Where the originals live                      | What `init-store` does                                                            |
+| --------------- | --------------------------------------------- | --------------------------------------------------------------------------------- |
+| `filesystem`    | A private directory on the service host       | Initializes an empty directory or checks an existing Ratbox directory             |
+| `seaweedfs`     | A SeaweedFS S3 gateway, such as a private NAS | Checks the bucket and can create it with a bootstrap identity                     |
+| `s3`            | An AWS S3 general purpose bucket              | Checks the existing bucket using the AWS credential chain or an explicit key pair |
+| `r2`            | A Cloudflare R2 bucket                        | Checks the existing bucket at the account's global, EU or FedRAMP endpoint        |
+| `s3-compatible` | A custom S3 endpoint                          | Checks the existing bucket with configurable region, path style and CA            |
+
+See the [filesystem quickstart, provider settings and adapter contract](STORAGE.md), [NAS deployment](OPERATIONS.md#first-installation) and [agent enrollment](OPERATIONS.md#install-and-enroll). Each service has one active store and a local SQLite ledger. Existing untagged SeaweedFS settings still work.
 
 ## Hand off a file
 
@@ -61,7 +77,7 @@ The old reference still identifies the original bytes. A concurrent replacement 
 - **Find.** Files are returned newest publication first, including earlier revisions. Search by a literal phrase or filename tokens, exact ref, `--type image`, full media type, `--actor`, `--from`, inclusive `--since` or exclusive `--before` in epoch milliseconds. Use the same filters and pass `.result.next` as `--cursor` until it is null. Pages default to 20 and cap at 100. The pending count is for the whole space. Repeat a search after pending work clears if completeness matters.
 - **Inspect.** Resolve a committed revision immediately, even while search catches up. The index states are `pending`, `indexed`, `metadata`, `partial` and `failed`. Metadata-only files can still be found by name. An unavailable search index returns an error. A successful empty query returns an empty array.
 - **Retry.** The CLI writes one JSON envelope to stdout for success. On failure it exits nonzero and writes one JSON error to stderr. Read `.error.code`, `.error.retryable`, `.error.requestId`, `.fix` and `.next_actions`. Retry the same upload with the same ID and arguments. On `RequestConflict`, inspect what changed. On `Integrity`, keep the known-good input and investigate before creating a replacement.
-- **Discover.** Run `ratbox` for the JSON command tree, `ratbox find --help` for flags, and `ratbox status` for a signed readiness check. Check `.result.storage == "ready"` separately from the request’s `.ok`.
+- **Discover.** Run `ratbox` for the JSON command tree, `ratbox find --help` for flags, and `ratbox status` for a signed readiness check. Check `.result.adapter` and `.result.storage == "ready"` separately from the request’s `.ok`. Run `ratbox adapters` for credential-free example settings.
 
 ## MCP over stdio
 
@@ -89,11 +105,12 @@ MCP returns structured tool results directly. For a derived file, pass an array 
 - The [SQLite host](apps/ratbox/src/platform.ts) implements the subset of the Alchemy Domain platform used here. It commits state, events, receipts and projection deliveries in one transaction. It is a single-service host. It does not require an existing celld installation. The operator maintains a separate, reloadable public grant list.
 - [Transfers](apps/ratbox/src/transfers.ts) reserve an actor-scoped intent, upload immutable objects, verify the stored bytes and compare the expected head before publication. Part size is 8 MiB, up to 10,000 parts or 78.125 GiB per file. The current release resumes uploads. A failed download starts over. The authenticated file endpoint also supports a single HTTP byte range.
 - [Search](apps/ratbox/src/catalog.ts) uses SQLite FTS5. UTF-8 text, PDF pages and English OCR for PNG, JPEG, WebP and TIFF are supported with the optional [isolated parsers](apps/ratbox/src/extract.ts). Extraction skips files over 32 MiB. Plain text is limited to 2,097,152 characters. Parser output is capped at 2 MiB with up to 512 PDF pages. A parser failure leaves a retrievable original. Video, archives and other arbitrary formats remain searchable by metadata.
-- SeaweedFS owns original bytes on the NAS. Clients reach the service over private HTTPS. Only the service uses the bucket. The storage gateway allows a single private peer over TLS 1.3. See [operations](OPERATIONS.md) for the exact network boundaries, configuration and recovery procedure.
+- [Effect layers](apps/ratbox/src/runtime.ts) connect the model to a platform, catalog, authorization, transfer journal, extractor and [object store](apps/ratbox/src/storage/contract.ts). The same scoped storage service serves HTTP transfers, indexing and operator commands. [Domain stories](packages/domain/test/ratbox.story.test.ts) exercise commands, projections and queries in memory.
+- Only the service opens the configured directory or bucket. Clients reach the application over private HTTPS. The optional NAS gateway restricts storage traffic to one private peer over TLS 1.3. See [operations](OPERATIONS.md) for trust boundaries and recovery.
 
 ## Build and test
 
-Use Node 24.18 or later, pnpm 11.29.0 and Go 1.24 or later. The build resolves the pinned Rat King mailbox client from GitHub. The integration test uses OpenSSL and a checksum-verified SeaweedFS 4.48 binary on Linux x86-64. Set `RATBOX_WEED` to a trusted binary on other hosts. Linux PDF extraction tests require working unprivileged Bubblewrap, prlimit and Poppler when installed.
+Use Node 24.18 or later, pnpm 11.29.0 and Go 1.24 or later. The build resolves the pinned Rat King mailbox client from GitHub. The SeaweedFS and cross-provider runs use OpenSSL, curl, tar and a checksum-verified SeaweedFS 4.48 binary on Linux x86-64. Set `RATBOX_WEED` to a trusted binary on other hosts. Linux PDF extraction tests require working unprivileged Bubblewrap, prlimit and Poppler when installed.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -105,6 +122,6 @@ The [build script](apps/ratbox/build.mjs) produces a single executable at `apps/
 
 ## Current scope
 
-One shared space, explicit reader and writer grants, one application process, one NAS, no unattended deletion. A writer can replace any shared file when it provides the current base. Local identities use the Rat King ES256 signing format with an explicit public document. They are not registered Rat King mailboxes. A service outage prevents direct file access. A successful save does not certify an offsite backup.
+One shared space, explicit reader and writer grants, one application process and one active store. There is no unattended deletion of originals or continuous replication. A writer can replace any shared file when it provides the current base. Local identities use the Rat King ES256 signing format with an explicit public document. They are not registered Rat King mailboxes. A service outage prevents direct file access. A successful save does not certify an offsite backup.
 
 This release is for agents. It does not sync Dropbox, mount a Finder share, change TestFlight, provide a web viewer, execute HTML, transcribe video, or schedule render workers.

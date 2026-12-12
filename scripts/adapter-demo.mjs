@@ -7,6 +7,7 @@ import { randomBytes, randomInt } from "node:crypto"
 import { once } from "node:events"
 import { mkdir, mkdtemp, writeFile, readFile, readdir, symlink, rm } from "node:fs/promises"
 import { existsSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -16,10 +17,37 @@ import { fileURLToPath } from "node:url"
 const execute = promisify(execFile)
 const repo = fileURLToPath(new URL("..", import.meta.url))
 const bin = join(repo, "apps/ratbox/dist/ratbox.mjs")
+const mode = process.argv[2] ?? "seaweedfs"
+assert.ok(["filesystem", "seaweedfs", "portable"].includes(mode))
+const withWeed = mode !== "filesystem"
+const initialAdapter = mode === "seaweedfs" ? "seaweedfs" : "filesystem"
 const weed = process.env.RATBOX_WEED ?? join(repo, ".state/weed")
-if (!process.env.RATBOX_WEED) execFileSync("bash", [join(repo, "scripts/weed.sh")], { cwd: repo })
+if (withWeed && !process.env.RATBOX_WEED) execFileSync("bash", [join(repo, "scripts/weed.sh")], { cwd: repo })
+// SeaweedFS defaults its four gRPC ports to HTTP + 10000. Keep both sets
+// below the usual ephemeral range so client connections cannot take them.
+async function demoPorts() {
+  const offsets = withWeed ? [0, 1, 2, 3, 4, 5, 6, 10001, 10002, 10003, 10004] : [0, 5]
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const base = randomInt(12000, 21400)
+    const listeners = []
+    try {
+      for (const offset of offsets) {
+        const listener = createServer()
+        listener.listen(base + offset, "127.0.0.1")
+        await once(listener, "listening")
+        listeners.push(listener)
+      }
+      return base
+    } catch (error) {
+      if (error.code !== "EADDRINUSE") throw error
+    } finally {
+      await Promise.all(listeners.map((listener) => new Promise((done) => listener.close(done))))
+    }
+  }
+  throw new Error("Could not allocate loopback ports for the local demonstration")
+}
+const port = await demoPorts()
 const dir = await mkdtemp(join(tmpdir(), "ratbox-test-"))
-const port = randomInt(21000, 39500)
 const endpoint = "http://127.0.0.1:" + port
 const bucket = "ratbox-test-" + randomBytes(6).toString("hex")
 const config = join(dir, "server.json")
@@ -67,15 +95,19 @@ function launch(binary, args) {
 }
 const ready = async (proc, url, status) => {
   const start = Date.now()
+  let last = "no response"
   while (Date.now() - start < 30000 && proc.exitCode === null) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(800) })
       await res.body?.cancel()
+      last = "HTTP " + res.status
       if (status.includes(res.status)) return
-    } catch {}
+    } catch (error) {
+      last = error.cause?.code ?? error.name
+    }
     await delay(100)
   }
-  throw new Error("Service failed readiness check")
+  throw new Error("Service failed readiness check (" + last + ")")
 }
 const stop = async (proc, signal = "SIGTERM") => {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
@@ -91,60 +123,74 @@ const stop = async (proc, signal = "SIGTERM") => {
 const access = randomBytes(12).toString("hex")
 const secret = randomBytes(24).toString("hex")
 let storage, server, proxy, edge
+let legacy = mode === "seaweedfs" ? process.env.RATBOX_PREVIOUS_BIN : undefined
 const start = async (file = config) => {
-  server = launch(bin, ["serve", "--config", file])
+  server = launch(legacy ?? bin, ["serve", "--config", file])
   await ready(server, endpoint + "/healthz", [200])
 }
 const save = async (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600 })
 const grants = []
 try {
-  await mkdir(join(dir, "data"))
-  edge = await storageProxy(port + 6, port + 1, dir)
-  const store = { endpoint: edge.endpoint, ca: edge.ca, bucket, accessKeyId: access, secretAccessKey: secret }
-  await save(join(dir, "s3.json"), {
-    identities: [
-      {
-        name: "local",
-        credentials: [{ accessKey: access, secretKey: secret }],
-        actions: ["Admin", "Read", "Write", "List"],
-      },
-    ],
-  })
+  const discovery = await command(join(dir, "not-a-config.json"), "adapters")
+  assert.deepEqual(discovery.adapters, ["filesystem", "seaweedfs", "s3", "r2", "s3-compatible"])
+  console.log("Available storage adapters", discovery.adapters.join(", "))
+  let remote
+  if (withWeed) {
+    await mkdir(join(dir, "data"))
+    edge = await storageProxy(port + 6, port + 1, dir)
+    remote = { endpoint: edge.endpoint, ca: edge.ca, bucket, accessKeyId: access, secretAccessKey: secret }
+    await save(join(dir, "s3.json"), {
+      identities: [
+        {
+          name: "local",
+          credentials: [{ accessKey: access, secretKey: secret }],
+          actions: ["Admin", "Read", "Write", "List"],
+        },
+      ],
+    })
+    storage = launch(weed, [
+      "server",
+      "-dir=" + join(dir, "data"),
+      "-s3",
+      "-s3.config=" + join(dir, "s3.json"),
+      "-s3.iam=false",
+      "-s3.port.iceberg=0",
+      "-s3.port.lance=0",
+      "-master.telemetry=false",
+      "-ip=127.0.0.1",
+      "-ip.bind=127.0.0.1",
+      "-volume.max=12",
+      "-master.volumeSizeLimitMB=128",
+      "-volume.pprof=false",
+      "-metricsPort=0",
+      "-debug=false",
+      "-s3.port=" + (port + 1),
+      "-filer.port=" + (port + 2),
+      "-volume.port=" + (port + 3),
+      "-master.port=" + (port + 4),
+    ])
+    await ready(storage, "http://127.0.0.1:" + (port + 1), [403, 401])
+    console.log("SeaweedFS running, unauthenticated request denied")
+  }
+  // Exercise the original, untagged SeaweedFS settings on the compatibility run.
+  const store = initialAdapter === "filesystem" ? { adapter: "filesystem", root: "local-objects" } : remote
   const serverConfig = {
     endpoint,
     port: port + 5,
     grants: publicFile,
     database: "ratbox.sqlite",
     store,
-    ...(existsSync("/usr/bin/pdftotext") ? { pdf: "/usr/bin/pdftotext" } : {}),
+    ...(mode === "seaweedfs" && existsSync("/usr/bin/pdftotext") ? { pdf: "/usr/bin/pdftotext" } : {}),
   }
   await save(config, serverConfig)
-  storage = launch(weed, [
-    "server",
-    "-dir=" + join(dir, "data"),
-    "-s3",
-    "-s3.config=" + join(dir, "s3.json"),
-    "-s3.iam=false",
-    "-master.telemetry=false",
-    "-ip=127.0.0.1",
-    "-ip.bind=127.0.0.1",
-    "-volume.max=12",
-    "-master.volumeSizeLimitMB=128",
-    "-volume.pprof=false",
-    "-metricsPort=0",
-    "-debug=false",
-    "-s3.port=" + (port + 1),
-    "-filer.port=" + (port + 2),
-    "-volume.port=" + (port + 3),
-    "-master.port=" + (port + 4),
-  ])
-  await ready(storage, "http://127.0.0.1:" + (port + 1), [403, 401])
-  console.log("SeaweedFS running, unauthenticated request denied")
-  const untrusted = join(dir, "untrusted.json")
-  await save(untrusted, { ...serverConfig, store: { ...store, ca: undefined } })
-  await fails(command(untrusted, "init-store"), "StoreUnavailable")
-  await command(config, "init-store")
-  console.log("Private TLS storage edge verified, including rejection without the trusted certificate")
+  if (withWeed) {
+    const untrusted = join(dir, "untrusted.json")
+    await save(untrusted, { ...serverConfig, store: { ...remote, ca: undefined } })
+    await fails(command(untrusted, "init-store"), "StoreUnavailable")
+    console.log("Untrusted TLS storage certificate rejected")
+  }
+  assert.deepEqual(await command(config, "init-store"), { ready: true, adapter: initialAdapter })
+  console.log("Starting signed agent workflow on", initialAdapter)
   for (const actor of accounts) {
     const grant = await client(actor, "init", "--name", actor, "--endpoint", endpoint)
     if (actor !== "outside") grants.push({ ...grant, access: "write" })
@@ -162,12 +208,14 @@ try {
   }
   proxy = await transferProxy(port, serverConfig.port, () => stop(server, "SIGKILL"))
   await start()
-  assert.equal((await client("studio", "status")).storage, "ready")
+  const readyStatus = await client("studio", "status")
+  assert.equal(readyStatus.storage, "ready")
+  if (!legacy) assert.equal(readyStatus.adapter, initialAdapter)
   const original = Buffer.from("An ergonomic split keyboard with twelve degrees of tenting angle.\n")
   await writeFile(join(dir, "research.md"), original)
   const put = ["put", "research.md", "--request-id", "first"]
   const first = await client("capture", ...put)
-  console.log("Saved", first.ref)
+  console.log(initialAdapter, first.ref, first.sha256)
   const inspect = await client("studio", "inspect", "--ref", first.ref)
   assert.equal(inspect.sha256, first.sha256)
   assert.deepEqual(await client("studio", "inspect", "--ref", first.link), inspect)
@@ -282,7 +330,14 @@ try {
       )
       assert.equal(error.requestId, "test-" + name)
       assert.equal(error.retryable, true)
+      const upgrading = legacy && name === "multipart"
+      if (upgrading) legacy = undefined
       await start()
+      if (upgrading) {
+        assert.equal((await client("studio", "status")).adapter, initialAdapter)
+        assert.deepEqual(first, await client("capture", ...put))
+        console.log("Upgraded the previous ledger with a committed receipt and one multipart part in flight")
+      }
     }
     const receipt = await client("capture", "put", name, "--request-id", "test-" + name)
     if (name === "multipart") assert.deepEqual(proxy.parts, [1, 2, 3])
@@ -320,13 +375,22 @@ try {
   const newConfig = join(dir, "restored.json")
   const restoredGrants = join(dir, "restored-grants.json")
   await save(restoredGrants, [grants[0]])
+  const recoveredStore = withWeed
+    ? { ...remote, adapter: "seaweedfs", bucket: bucket + "-recovered" }
+    : { adapter: "filesystem", root: "restored-objects" }
   await save(newConfig, {
     ...serverConfig,
     grants: restoredGrants,
     database: "restored.sqlite",
-    store: { ...store, bucket: bucket + "-recovered" },
+    store: recoveredStore,
   })
-  await command(newConfig, "init-store")
+  assert.equal((await command(newConfig, "init-store")).adapter, recoveredStore.adapter)
+  const wrong = join(dir, "wrong-storage.json")
+  await save(wrong, { ...serverConfig, store: recoveredStore })
+  await fails(command(wrong, "serve"), "RestoreConflict")
+  await fails(command(wrong, "audit"), "RestoreConflict")
+  await fails(command(wrong, "reindex"), "RestoreConflict")
+  console.log("Changing only the storage settings correctly refused")
   await fails(command(newConfig, "restore", "--from", "proof", "--manifest", "0".repeat(64)), "BackupInvalid")
   const snapshotInfo = JSON.parse(await readFile(join(dir, "proof/manifest.json"), "utf8"))
   const item = join(dir, "proof/originals", snapshotInfo.objects[0].key)
@@ -339,7 +403,10 @@ try {
   assert.equal(restore.restored, snap.objects)
   await stop(server)
   await start(newConfig)
-  assert.deepEqual(first, await client("capture", ...put))
+  assert.equal((await client("capture", "status")).adapter, recoveredStore.adapter)
+  const recoveredReceipt = await client("capture", ...put)
+  assert.deepEqual(first, recoveredReceipt)
+  console.log(recoveredStore.adapter, recoveredReceipt.ref, recoveredReceipt.sha256)
   await fails(client("studio", "inspect", "--ref", first.ref), "Unauthorized")
   await client("capture", "get", "--ref", first.ref, "--to", "restored.md")
   assert.deepEqual(await readFile(join(dir, "restored.md")), original)
@@ -355,7 +422,53 @@ try {
   assert.deepEqual(proxy.parts, [1, 1, 2, 3])
   await client("capture", "get", "--ref", resumed.ref, "--to", "resumed")
   assert.deepEqual(await readFile(join(dir, "resumed")), await readFile(join(dir, "multipart")))
-  console.log("Verified recovery of an in-flight multipart intent into the replacement bucket")
+  console.log("Verified recovery of an in-flight multipart upload into the replacement store")
+  if (mode === "portable") {
+    let previous = newConfig
+    for (const target of [
+      { ...remote, adapter: "s3-compatible", region: "us-east-1", bucket: bucket + "-generic" },
+      { adapter: "filesystem", root: "return-objects" },
+    ]) {
+      const label = target.adapter
+      await stop(server)
+      const destination = join(dir, label + "-server.json")
+      const next = { ...serverConfig, database: label + "-ledger.sqlite", store: target }
+      if (label === "s3-compatible") {
+        // Generic S3 targets must already exist. Provision only in the temporary SeaweedFS instance.
+        await save(destination, { ...next, store: { ...target, region: undefined, adapter: "seaweedfs" } })
+        await command(destination, "init-store")
+      }
+      await save(destination, next)
+      const backup = await command(previous, "snapshot", "--to", label + "-backup")
+      assert.equal((await command(destination, "init-store")).adapter, label)
+      await command(destination, "restore", "--from", backup.directory, "--manifest", backup.manifest)
+      await start(destination)
+      assert.equal((await client("studio", "status")).adapter, label)
+      const receipt = await client("capture", ...put)
+      assert.deepEqual(receipt, first)
+      const reader = await connect(bin, by("studio"), workspace)
+      try {
+        const filename = label + "-original.md"
+        assert.equal((await reader.call("Inspect_ask", { input: { ref: first.link } })).sha256, first.sha256)
+        await reader.call("Get", { ref: first.ref, to: filename })
+        assert.deepEqual(await readFile(join(workspace, filename)), original)
+        const results = await reader.call("Find_ask", { input: { from: first.ref } })
+        assert.equal(results.hits.length, 1)
+        assert.equal(
+          (await reader.call("Put", { path: "summary.txt", requestId: "derived-1", from: [first.ref] })).ref,
+          results.hits[0].ref,
+        )
+      } finally {
+        await reader.close()
+      }
+      const check = await command(destination, "audit", "--verify")
+      assert.equal(check.verified, backup.objects)
+      assert.equal(check.missing, 0)
+      console.log(label, receipt.ref, receipt.sha256)
+      previous = destination
+    }
+    console.log("Same reference, receipt, verified bytes and lineage via CLI and MCP at every target.")
+  }
   console.log("PASS")
 } catch (error) {
   console.error(messages.slice(-12).join("").slice(-2600))
@@ -364,7 +477,7 @@ try {
     console.error(
       error.stack
         .split("\n")
-        .filter((x) => x.includes("seaweed-test"))
+        .filter((x) => x.includes("adapter-demo"))
         .join("\n"),
     )
   process.exitCode = 1

@@ -50,7 +50,14 @@ const settings = ({ accessKey, secretKey }) => ({
   grants: join(config, "grants.json"),
   ...(existsSync(join(parsers, "pdftotext")) ? { pdf: join(parsers, "pdftotext") } : {}),
   ...(existsSync(join(parsers, "tesseract")) ? { ocr: join(parsers, "tesseract") } : {}),
-  store: { bucket, accessKeyId: accessKey, secretAccessKey: secretKey, endpoint: storage, ca },
+  store: {
+    adapter: "seaweedfs",
+    bucket,
+    accessKeyId: accessKey,
+    secretAccessKey: secretKey,
+    endpoint: storage,
+    ca,
+  },
 })
 const api = {
   name: "ratbox",

@@ -1,17 +1,17 @@
 import { createHash, randomUUID } from "node:crypto"
 import { constants, createReadStream, createWriteStream, existsSync, openSync, readFileSync } from "node:fs"
 import { copyFile, link, mkdir, open, unlink, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { backup, DatabaseSync } from "node:sqlite"
 import { Transform, type Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { isDeepStrictEqual } from "node:util"
 import { Hash, partCount, partLength, Published, Ref, Size } from "@ratbox/domain"
-import { Schema } from "effect"
+import { Clock, Effect, Schema, Stream } from "effect"
 import { Grants, loadFile, type ServerConfig } from "./config.ts"
-import { openDatabase, rebuild, workload } from "./database.ts"
-import { decode, fail, Failure } from "./errors.ts"
-import type { Objects } from "./objects.ts"
+import { openDatabase, rebuild, workload, bindStore, checkBinding } from "./database.ts"
+import { asFailure, decode, fail, Failure } from "./errors.ts"
+import { ObjectStore, type Objects } from "./storage/contract.ts"
 
 const Entry = Schema.Struct({ ref: Ref, key: Hash, bytes: Size, sha256: Hash })
 type Entry = typeof Entry.Type
@@ -24,7 +24,7 @@ const Manifest = Schema.Struct({
 type Manifest = typeof Manifest.Type
 const bad = () =>
   fail("BackupInvalid", "Check snapshot files and checksums. Restore only a complete, trusted snapshot.")
-const conflict = () => fail("RestoreConflict", "Select an unused database path and a dedicated empty bucket.")
+const conflict = () => fail("RestoreConflict", "Select an unused database path and a dedicated empty store.")
 const readable = (path: string) => new DatabaseSync(path, { readOnly: true, timeout: 5000 })
 const stream = (file: string) =>
   createReadStream(file, { fd: openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW), autoClose: true })
@@ -78,100 +78,121 @@ const verifyFile = async (source: Readable, entry: Entry, dest?: string) => {
   if (bytes !== entry.bytes || hash.digest("hex") !== entry.sha256) throw bad()
 }
 
-async function* keys(store: Objects) {
-  let cursor: string | undefined
-  do {
-    const page = await store.list(cursor)
-    yield* page.keys
-    if (page.next && page.next === cursor)
-      throw fail("StoreUnavailable", "The object listing did not advance.")
-    cursor = page.next
-  } while (cursor)
-}
+const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: asFailure })
+const io = <A>(run: () => Promise<A>) =>
+  Effect.tryPromise({
+    try: run,
+    catch: (cause) =>
+      Schema.is(Failure)(cause)
+        ? cause
+        : fail("BackupInvalid", "Check snapshot paths, available space and file permissions."),
+  })
 
-export async function audit(config: ServerConfig, store: Objects, verify: boolean) {
-  const db = readable(config.database)
-  try {
-    const objects = entries(db)
-    const committed = new Map(objects.map((entry) => [entry.key, entry]))
-    const pending = db.prepare("SELECT 1 FROM heads WHERE kind='Upload' AND id=?")
-    const unmatched: string[] = []
-    let reserved = 0,
-      unknown = 0,
-      multipart = 0,
-      verified = 0
-    for await (const key of keys(store)) {
-      if (committed.delete(key)) continue
+const sourceDatabase = Effect.fn("Maintenance.source")(function* (path: string, binding: string) {
+  const db = yield* Effect.acquireRelease(
+    attempt(() => readable(path)),
+    (db) => Effect.sync(() => db.close()),
+  )
+  yield* attempt(() => checkBinding(db, binding))
+  return db
+})
+
+export const audit = Effect.fn("Maintenance.audit")(function* (config: ServerConfig, verify: boolean) {
+  const store = yield* ObjectStore
+  const db = yield* sourceDatabase(config.database, store.binding)
+  const objects = yield* attempt(() => entries(db))
+  const committed = new Map(objects.map((entry) => [entry.key, entry]))
+  const pending = db.prepare("SELECT 1 FROM heads WHERE kind='Upload' AND id=?")
+  const unmatched: string[] = []
+  let reserved = 0,
+    unknown = 0,
+    verified = 0
+  yield* Stream.runForEach(store.keys, (key) =>
+    Effect.sync(() => {
+      if (committed.delete(key)) return
       if (pending.get(key)) reserved++
       else unknown++
       if (unmatched.length < 20 && Schema.is(Hash)(key)) unmatched.push(key)
-    }
-    for await (const _item of store.multipart()) multipart++
-    if (verify)
-      for (const entry of objects) {
-        if (!committed.has(entry.key)) {
-          await store.verify({ key: entry.key, intent: entry })
-          verified++
-        }
+    }),
+  )
+  const multipart = yield* Stream.runCount(store.multipart)
+  if (verify)
+    for (const entry of objects) {
+      if (!committed.has(entry.key)) {
+        yield* store.verify({ key: entry.key, intent: entry })
+        verified++
       }
-    const missing = [...committed.values()].slice(0, 20).map((e) => e.ref)
-    return {
-      ...workload(db),
-      recorded: objects.length,
-      verified,
-      missing: committed.size,
-      missingRefs: missing,
-      unpublished: reserved,
-      unknown,
-      multipart,
-      unmatchedKeys: unmatched,
     }
-  } finally {
-    db.close()
+  return {
+    adapter: store.name,
+    ...workload(db),
+    recorded: objects.length,
+    verified,
+    missing: committed.size,
+    missingRefs: [...committed.values()].slice(0, 20).map((e) => e.ref),
+    unpublished: reserved,
+    unknown,
+    multipart,
+    unmatchedKeys: unmatched,
   }
-}
+}, Effect.scoped)
 
-export async function snapshot(config: ServerConfig, store: Objects, directory: string) {
+const copyDatabase = Effect.fn("Maintenance.copyDatabase")(function* (
+  path: string,
+  target: string,
+  binding: string,
+) {
+  const source = yield* sourceDatabase(path, binding)
+  yield* io(() => backup(source, target))
+  const copy = yield* sourceDatabase(target, binding)
+  return yield* attempt(() => entries(copy))
+}, Effect.scoped)
+
+const copyOriginal = Effect.fn("Maintenance.copyOriginal")(function* (
+  store: Objects,
+  entry: Entry,
+  dest: string,
+) {
+  const body = yield* store.read(entry.key)
+  yield* io(() => verifyFile(body, entry, dest))
+}, Effect.scoped)
+
+export const snapshot = Effect.fn("Maintenance.snapshot")(function* (
+  config: ServerConfig,
+  directory: string,
+) {
+  const store = yield* ObjectStore
   const database = join(directory, "domain.sqlite")
   const originals = join(directory, "originals")
-  await mkdir(directory, { mode: 0o700 })
-  await mkdir(originals, { mode: 0o700 })
-  const source = readable(config.database)
-  try {
-    await backup(source, database)
-  } finally {
-    source.close()
-  }
-  const copy = readable(database)
-  const objects = (() => {
-    try {
-      return entries(copy)
-    } finally {
-      copy.close()
-    }
-  })()
-  await syncFile(database)
+  yield* io(async () => {
+    await mkdir(directory, { mode: 0o700 })
+    await mkdir(originals, { mode: 0o700 })
+  })
+  const objects = yield* copyDatabase(config.database, database, store.binding)
+  yield* io(() => syncFile(database))
   const manifest: Manifest = {
     format: "ratbox-1",
-    createdAt: Date.now(),
-    database: await checksum(database),
+    createdAt: yield* Clock.currentTimeMillis,
+    database: yield* io(() => checksum(database)),
     objects,
   }
-  for (const entry of objects) {
-    await verifyFile(await store.read(entry.key), entry, join(originals, entry.key))
-  }
+  for (const entry of objects) yield* copyOriginal(store, entry, join(originals, entry.key))
   const done = join(directory, "manifest.json")
-  await writeFile(done, JSON.stringify(manifest) + "\n", { flag: "wx", mode: 0o600 })
-  await syncFile(done)
-  await syncFile(originals)
-  await syncFile(directory)
-  return {
-    directory,
-    manifest: await checksum(done),
-    objects: objects.length,
-    bytes: objects.reduce((n, e) => n + e.bytes, 0),
-  }
-}
+  return yield* io(async () => {
+    await writeFile(done, JSON.stringify(manifest) + "\n", { flag: "wx", mode: 0o600 })
+    await syncFile(done)
+    await syncFile(originals)
+    await syncFile(directory)
+    await syncFile(dirname(directory))
+    return {
+      adapter: store.name,
+      directory,
+      manifest: await checksum(done),
+      objects: objects.length,
+      bytes: objects.reduce((n, e) => n + e.bytes, 0),
+    }
+  })
+})
 
 async function validate(directory: string, expected: string) {
   try {
@@ -194,13 +215,20 @@ async function validate(directory: string, expected: string) {
   }
 }
 
-async function importObject(store: Objects, source: string, entry: Entry) {
-  const file = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW)
-  try {
-    const count = partCount(entry.bytes)
-    const upload = count === 1 ? null : await store.begin(entry.key)
-    const etags: string[] = []
-    for (let n = 1; n <= count; n++) {
+const importObject = Effect.fn("Maintenance.importObject")(function* (
+  store: Objects,
+  source: string,
+  entry: Entry,
+) {
+  const file = yield* Effect.acquireRelease(
+    io(() => open(source, constants.O_RDONLY | constants.O_NOFOLLOW)),
+    (file) => Effect.promise(() => file.close()),
+  )
+  const count = partCount(entry.bytes)
+  const upload = count === 1 ? null : yield* store.begin(entry.key)
+  const tags: string[] = []
+  for (let n = 1; n <= count; n++) {
+    const chunk = yield* io(async () => {
       const chunk = Buffer.alloc(partLength(entry.bytes, n))
       let read = 0
       while (read < chunk.length) {
@@ -208,45 +236,53 @@ async function importObject(store: Objects, source: string, entry: Entry) {
         if (!bytesRead) throw bad()
         read += bytesRead
       }
-      etags.push(await store.part(entry.key, upload, n, chunk))
-    }
-    if (upload !== null) await store.complete(entry.key, upload, etags)
-    await store.verify({ key: entry.key, intent: entry })
-  } finally {
-    await file.close()
+      return chunk
+    })
+    tags.push(yield* store.part(entry.key, upload, n, chunk))
   }
-}
+  if (upload !== null) yield* store.complete(entry.key, upload, tags)
+  yield* store.verify({ key: entry.key, intent: entry })
+}, Effect.scoped)
 
-export async function restore(config: ServerConfig, store: Objects, from: string, expected: string) {
+export const restore = Effect.fn("Maintenance.restore")(function* (
+  config: ServerConfig,
+  from: string,
+  expected: string,
+) {
+  const store = yield* ObjectStore
   const destination = config.database
-  if (["", "-shm", "-wal", "-journal"].some((ext) => existsSync(destination + ext))) throw conflict()
-  loadFile(Grants, config.grants, false)
-  const { database, manifest } = await validate(from, expected)
-  if (!(await store.empty())) throw conflict()
+  if (["", "-shm", "-wal", "-journal"].some((ext) => existsSync(destination + ext))) return yield* conflict()
+  yield* attempt(() => loadFile(Grants, config.grants, false))
+  const { database, manifest } = yield* io(() => validate(from, expected))
+  if (!(yield* store.empty())) return yield* conflict()
   const stage = destination + "." + randomUUID() + ".partial"
-  await copyFile(database, stage, constants.COPYFILE_EXCL)
-  try {
+  yield* Effect.acquireRelease(
+    io(() => copyFile(database, stage, constants.COPYFILE_EXCL)),
+    () => Effect.promise(() => unlink(stage)),
+  )
+  yield* io(async () => {
     if ((await checksum(stage)) !== manifest.database) throw bad()
     const copy = openDatabase(stage)
     try {
-      copy.exec("DELETE FROM parts")
+      copy.exec("DELETE FROM parts; DELETE FROM sessions; DELETE FROM storage")
+      bindStore(copy, store.binding)
       rebuild(copy)
       copy.exec("PRAGMA wal_checkpoint(TRUNCATE)")
     } finally {
       copy.close()
     }
     await syncFile(stage)
-    for (const object of manifest.objects)
-      await importObject(store, join(from, "originals", object.key), object)
+  })
+  for (const object of manifest.objects)
+    yield* importObject(store, join(from, "originals", object.key), object)
+  yield* io(async () => {
     await link(stage, destination)
-    return { restored: manifest.objects.length, index: "pending", grants: "operator-supplied" }
-  } catch (error) {
-    if (Schema.is(Failure)(error)) throw error
-    throw fail(
-      "BackupInvalid",
-      "Restore failed. Preserve the partial bucket for review and retry into a fresh destination.",
-    )
-  } finally {
-    await unlink(stage)
+    await syncFile(dirname(destination))
+  })
+  return {
+    adapter: store.name,
+    restored: manifest.objects.length,
+    index: "pending",
+    grants: "operator-supplied",
   }
-}
+}, Effect.scoped)

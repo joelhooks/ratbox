@@ -1,13 +1,16 @@
 import { expect, it } from "@effect/vitest"
 import { AgentApi, type Intent, PartBytes } from "@ratbox/domain"
-import { Clock, Effect } from "effect"
+import { Clock, Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { Readable } from "node:stream"
-import { openDatabase, rebuild, workload } from "../src/database.ts"
+import { Database, openDatabase, rebuild, workload } from "../src/database.ts"
 import { fail } from "../src/errors.ts"
-import { digest, type Objects } from "../src/objects.ts"
-import { runtime } from "../src/runtime.ts"
-import { makeTransfers } from "../src/transfers.ts"
+import { Access } from "../src/auth.ts"
+import { extractorLayer } from "../src/extract.ts"
+import { digest, fromAdapter, ObjectStore, type ObjectAdapter } from "../src/storage/contract.ts"
+import { applicationLayer, sqliteServices } from "../src/runtime.ts"
+import { ProjectionQueue } from "../src/platform.ts"
+import { Transfers } from "../src/transfers.ts"
 
 const actor = "did:web:author"
 const memory = () => {
@@ -18,17 +21,19 @@ const memory = () => {
   const unsupported = async (): Promise<never> => {
     throw new Error("Unexpected storage operation")
   }
-  const store: Objects = {
+  const adapter: ObjectAdapter = {
     initialize: unsupported,
     check: unsupported,
     empty: unsupported,
     abort: unsupported,
     complete: unsupported,
-    list: unsupported,
+    keys: async function* () {
+      yield* files.keys()
+    },
     multipart: async function* () {
       yield* []
     },
-    close: () => {},
+
     begin: async () => {
       const id = "session-" + ++sequence
       sessions.add(id)
@@ -45,12 +50,8 @@ const memory = () => {
       if (!bytes || state.offline) throw fail("StoreUnavailable", "Store unavailable")
       return Readable.from([bytes])
     },
-    verify: async ({ key, intent }) => {
-      const bytes = files.get(key)
-      if (!bytes || digest(bytes) !== intent.sha256) throw fail("Integrity", "Invalid bytes")
-    },
   }
-  return { state, store, files, sessions }
+  return { state, store: fromAdapter("memory", ["fixture"], adapter), files, sessions }
 }
 
 const fixture = Effect.fn("Test.fixture")(function* () {
@@ -58,9 +59,17 @@ const fixture = Effect.fn("Test.fixture")(function* () {
     Effect.sync(() => openDatabase(":memory:")),
     (db) => Effect.sync(() => db.close()),
   )
-  const storage = memory()
-  const host = runtime(db, storage.store, {})
-  return { db, host, ...storage }
+  const { state, store, files, sessions } = memory()
+  const permissions = Layer.succeed(Access, {
+    authenticate: () => Effect.die("No network in this fixture"),
+    requireWrite: () => (state.permission ? Effect.void : Effect.fail(fail("PermissionDenied", "revoked"))),
+  })
+  const layer = applicationLayer.pipe(
+    Layer.provideMerge(sqliteServices()),
+    Layer.provide([Layer.succeed(Database, db), extractorLayer({}), permissions]),
+    Layer.provide(Layer.succeed(ObjectStore, store)),
+  )
+  return { db, layer, state, files, sessions }
 })
 const metadata = (body: Buffer, requestId: string, options: Partial<Intent> = {}): Intent => ({
   requestId,
@@ -76,10 +85,11 @@ const metadata = (body: Buffer, requestId: string, options: Partial<Intent> = {}
 
 it.effect("an outage delays indexing, leaves metadata searchable, and never hides a pinned revision", () =>
   Effect.gen(function* () {
-    const { db, host, store, state } = yield* fixture()
+    const { db, layer, state } = yield* fixture()
     yield* Effect.gen(function* () {
+      const host = yield* ProjectionQueue
       const api = yield* AgentApi.clientInProcess
-      const transfers = yield* makeTransfers(db, store, () => {})
+      const transfers = yield* Transfers
       const text = Buffer.from("café document with keyboard tenting")
       const { ticket } = yield* transfers.reserve(actor, metadata(text, "abc"))
       yield* transfers.part(actor, ticket, 1, text)
@@ -101,16 +111,17 @@ it.effect("an outage delays indexing, leaves metadata searchable, and never hide
       expect((yield* api.Find({})).pending).toBe(1)
       yield* host.processOne()
       expect(yield* api.Find({ query: "cafe document" })).toEqual(hit)
-    }).pipe(Effect.provide(host.layer))
+    }).pipe(Effect.provide(layer))
   }),
 )
 
 it.effect("new publications never shift a cursor, and search filters never run user expressions", () =>
   Effect.gen(function* () {
-    const { db, host, store } = yield* fixture()
+    const { db, layer } = yield* fixture()
     yield* Effect.gen(function* () {
+      const host = yield* ProjectionQueue
       const api = yield* AgentApi.clientInProcess
-      const transfers = yield* makeTransfers(db, store, () => {})
+      const transfers = yield* Transfers
       const save = Effect.fn("Test.save")(function* (requestId: string, fields: Partial<Intent> = {}) {
         const body = Buffer.from("An ordinary report about " + requestId)
         const { ticket } = yield* transfers.reserve(actor, metadata(body, requestId, fields))
@@ -145,17 +156,15 @@ it.effect("new publications never shift a cursor, and search filters never run u
       rebuild(db)
       while (yield* host.processOne()) yield* Effect.yieldNow
       expect((yield* api.Find({ query: "first" })).hits[0]?.ref).toBe(first)
-    }).pipe(Effect.provide(host.layer))
+    }).pipe(Effect.provide(layer))
   }),
 )
 
 it.effect("changing permissions before commit leaves a recoverable object and no revision", () =>
   Effect.gen(function* () {
-    const { db, host, store, state, files } = yield* fixture()
+    const { db, layer, state, files } = yield* fixture()
     yield* Effect.gen(function* () {
-      const transfers = yield* makeTransfers(db, store, () => {
-        if (!state.permission) throw fail("PermissionDenied", "revoked")
-      })
+      const transfers = yield* Transfers
       const text = Buffer.from("first")
       const intent = metadata(text, "reserve")
       const { ticket } = yield* transfers.reserve(actor, intent)
@@ -176,15 +185,15 @@ it.effect("changing permissions before commit leaves a recoverable object and no
       expect(conflict.code).toBe("RequestConflict")
       const other = yield* transfers.reserve("did:web:other", intent)
       expect(other.ticket).not.toEqual(ticket)
-    }).pipe(Effect.provide(host.layer))
+    }).pipe(Effect.provide(layer))
   }),
 )
 
 it.effect("a lost multipart session does not reuse its saved part list", () =>
   Effect.gen(function* () {
-    const { db, host, store, sessions } = yield* fixture()
+    const { layer, sessions } = yield* fixture()
     yield* Effect.gen(function* () {
-      const transfers = yield* makeTransfers(db, store, () => {})
+      const transfers = yield* Transfers
       const body = Buffer.from("tail")
       const intent = metadata(body, "multi", { bytes: PartBytes + body.length })
       const { ticket } = yield* transfers.reserve(actor, intent)
@@ -196,6 +205,6 @@ it.effect("a lost multipart session does not reuse its saved part list", () =>
       expect(resumed.parts).toEqual([])
       expect(resumed.ticket).toBe(ticket)
       expect(sessions.size).toBe(1)
-    }).pipe(Effect.provide(host.layer))
+    }).pipe(Effect.provide(layer))
   }),
 )

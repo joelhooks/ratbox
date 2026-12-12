@@ -53,6 +53,20 @@ const next = (name: string, result: unknown) => {
     }
     return actions
   }
+  if (name === "adapters")
+    return [
+      {
+        command: "ratbox --config <server> init-store",
+        description: "Prepare the chosen storage target using a private server configuration.",
+      },
+    ]
+  if (name === "init-store")
+    return [
+      {
+        command: "ratbox --config <server> serve",
+        description: "Start the service with this configuration after setup or restore.",
+      },
+    ]
   if (name === "init") return [identity, check]
   if (name === "status") return [find, inspect]
   return [check, find]

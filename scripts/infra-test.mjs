@@ -32,6 +32,7 @@ try {
   const path = join(config, "server.json")
   const service = read(path)
   assert.equal(service.endpoint, endpoint)
+  assert.equal(service.store.adapter, "seaweedfs")
   assert.equal(service.store.ca, join(config, "edge.crt"))
   assert.equal(statSync(path).mode & 0o777, 0o600)
   const init = read(join(setup, "initial-store.json"))

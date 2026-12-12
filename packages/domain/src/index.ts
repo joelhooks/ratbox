@@ -66,23 +66,22 @@ export class AgentApi extends Domain.Api(
   { description: "Private files for agents. Use a pinned reference to identify exact bytes." },
 ) {}
 
-export const model = Ratbox.layer(
-  Layer.mergeAll(
-    Find.toLayer(Effect.map(Catalog, (catalog) => catalog.find)),
-    Inspect.toLayer(
-      Effect.map(
-        Catalog,
-        (catalog) =>
-          ({ ref }) =>
-            catalog.inspect(ref),
-      ),
+export const handlers = Layer.mergeAll(
+  Find.toLayer(Effect.map(Catalog, (catalog) => catalog.find)),
+  Inspect.toLayer(
+    Effect.map(
+      Catalog,
+      (catalog) =>
+        ({ ref }) =>
+          catalog.inspect(ref),
     ),
-    Index.toLayer(
-      Effect.map(Catalog, (catalog) =>
-        Effect.fn("Ratbox.project")(function* (batch) {
-          yield* Effect.forEach(batch, ({ event }) => catalog.index(event), { discard: true })
-        }),
-      ),
+  ),
+  Index.toLayer(
+    Effect.map(Catalog, (catalog) =>
+      Effect.fn("Ratbox.project")(function* (batch) {
+        yield* Effect.forEach(batch, ({ event }) => catalog.index(event), { discard: true })
+      }),
     ),
   ),
 )
+export const model = Ratbox.layer(handlers)

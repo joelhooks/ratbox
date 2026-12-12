@@ -1,6 +1,6 @@
 {
   "name": "ratbox",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,9 +11,12 @@
     "format": "oxfmt --write .",
     "ratbox": "node apps/ratbox/dist/ratbox.mjs",
     "dev": "node apps/ratbox/src/main.ts",
-    "test:seaweed": "node scripts/seaweed-test.mjs",
+    "test:seaweed": "node scripts/adapter-demo.mjs seaweedfs",
+    "demo:filesystem": "pnpm --filter @ratbox/cli build && node scripts/adapter-demo.mjs filesystem",
+    "demo:adapters": "pnpm --filter @ratbox/cli build && pnpm demo:signing && node scripts/adapter-demo.mjs portable",
+    "demo:signing": "pnpm --filter @ratbox/cli exec vitest run test/providers.test.ts --reporter=verbose",
     "test:infra": "node scripts/infra-test.mjs && cd infra/store-edge && go test ./... && go vet ./...",
-    "verify:all": "pnpm verify && pnpm test:seaweed"
+    "verify:all": "pnpm verify && pnpm test:seaweed && node scripts/adapter-demo.mjs portable"
   },
   "devDependencies": {
     "@types/node": "24.19.4",

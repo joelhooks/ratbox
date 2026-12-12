@@ -3,24 +3,12 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { Identity } from "@rat-king/mailbox-client"
 import { Document } from "@rat-king/mailbox-client/auth"
-import { Schema } from "effect"
+import { Schema, type SchemaAST } from "effect"
 import { decode, fail } from "./errors.ts"
+import { origin, resolveStore, StoreConfig } from "./storage/config.ts"
+export { StoreConfig } from "./storage/config.ts"
 
-const host = (allowPrefix = false) =>
-  Schema.String.check(
-    Schema.makeFilter((input) => {
-      if (!URL.canParse(input)) return "Expected an HTTPS origin"
-      const url = new URL(input)
-      const secure =
-        url.protocol === "https:" ||
-        (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
-      return (
-        (secure && (url.origin === input || (allowPrefix && url.origin + "/ratbox" === input))) ||
-        "Use a canonical HTTPS endpoint or loopback HTTP. Only the service may have a /ratbox prefix."
-      )
-    }),
-  )
-export const ClientConfig = Schema.Struct({ endpoint: host(true), identity: Identity })
+export const ClientConfig = Schema.Struct({ endpoint: origin(true), identity: Identity })
 export type ClientConfig = typeof ClientConfig.Type
 export const AgentGrant = Schema.Struct({ document: Document, access: Schema.Literals(["read", "write"]) })
 export const Grants = Schema.Array(AgentGrant).check(
@@ -31,16 +19,8 @@ export const Grants = Schema.Array(AgentGrant).check(
   ),
 )
 export type Grants = typeof Grants.Type
-export const StoreConfig = Schema.Struct({
-  endpoint: host(),
-  ca: Schema.optionalKey(Schema.NonEmptyString),
-  bucket: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u)),
-  accessKeyId: Schema.NonEmptyString,
-  secretAccessKey: Schema.NonEmptyString,
-})
-export type StoreConfig = typeof StoreConfig.Type
 export const ServerConfig = Schema.Struct({
-  endpoint: host(true),
+  endpoint: origin(true),
   port: Schema.Int.check(Schema.isBetween({ minimum: 1024, maximum: 65535 })),
   store: StoreConfig,
   database: Schema.NonEmptyString,
@@ -49,11 +29,16 @@ export const ServerConfig = Schema.Struct({
   ocr: Schema.optionalKey(Schema.NonEmptyString),
 })
 export type ServerConfig = typeof ServerConfig.Type
-export const loadFile = <A>(schema: Schema.Decoder<A>, path: string, privateFile = true): A => {
+export const loadFile = <A>(
+  schema: Schema.Decoder<A>,
+  path: string,
+  privateFile = true,
+  options?: SchemaAST.ParseOptions,
+): A => {
   try {
     const meta = statSync(path)
     if (!meta.isFile() || meta.size > 2 ** 20 || (privateFile && (meta.mode & 0o077) !== 0)) throw new Error()
-    return decode(schema, JSON.parse(readFileSync(path, "utf8")))
+    return Schema.decodeUnknownSync(schema, options)(JSON.parse(readFileSync(path, "utf8")))
   } catch {
     throw fail(
       "Configuration",
@@ -62,7 +47,7 @@ export const loadFile = <A>(schema: Schema.Decoder<A>, path: string, privateFile
   }
 }
 export const loadServer = (file: string) => {
-  const config = loadFile(ServerConfig, file)
+  const config = loadFile(ServerConfig, file, true, { onExcessProperty: "error" })
   const relative = (path: string) => resolve(dirname(file), path)
   return {
     ...config,
@@ -70,7 +55,7 @@ export const loadServer = (file: string) => {
     grants: relative(config.grants),
     ...(config.pdf ? { pdf: relative(config.pdf) } : {}),
     ...(config.ocr ? { ocr: relative(config.ocr) } : {}),
-    store: { ...config.store, ...(config.store.ca ? { ca: relative(config.store.ca) } : {}) },
+    store: resolveStore(dirname(file), config.store),
   }
 }
 

@@ -19,9 +19,9 @@ import {
   Size,
   Sources,
 } from "@ratbox/domain"
-import { Effect, Layer, Schema } from "effect"
+import { Context, Effect, Layer, Schema, Stream } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
-import { type Operation, type Sign, signer } from "./auth.ts"
+import { type Operation, signer } from "./auth.ts"
 import type { ClientConfig } from "./config.ts"
 import { decode, fail, Failure, networkFailure, readFailure } from "./errors.ts"
 import { Ticket } from "./transfers.ts"
@@ -110,6 +110,7 @@ export const Fetched = Schema.Struct({
 })
 export const Status = Schema.Struct({
   actor: Actor,
+  adapter: Schema.optionalKey(Schema.NonEmptyString),
   storage: Schema.Literals(["ready", "unavailable"]),
   revisions: Schema.Int,
   pending: Schema.Int,
@@ -118,51 +119,6 @@ export const Status = Schema.Struct({
   ocr: Schema.Boolean,
 })
 
-const request = Effect.fn("Client.request")(function* (
-  sign: Sign,
-  op: Operation,
-  url: string,
-  method: string,
-  body?: Uint8Array<ArrayBuffer> | string,
-) {
-  const headers = yield* sign(op)
-  const response = yield* Effect.tryPromise({
-    try: (signal) =>
-      fetch(url, {
-        method,
-        headers: {
-          ...headers,
-          "content-type": typeof body === "string" ? "application/json" : "application/octet-stream",
-        },
-        redirect: "error",
-        signal,
-        ...(body !== undefined ? { body } : {}),
-      }),
-    catch: networkFailure,
-  })
-  if (!response.ok) {
-    const failure = yield* Effect.tryPromise({
-      try: async () => decode(Failure, await response.json()),
-      catch: networkFailure,
-    })
-    return yield* failure
-  }
-  return response
-})
-
-const post = Effect.fn("Client.post")(function* <A>(
-  sign: Sign,
-  operation: Operation,
-  url: string,
-  schema: Schema.Decoder<A>,
-  body?: string,
-) {
-  const response = yield* request(sign, operation, url, "POST", body)
-  return yield* Effect.tryPromise({
-    try: async () => decode(schema, await response.json()),
-    catch: networkFailure,
-  })
-})
 const withFile = Effect.fn("Client.open")(function* (root: string | undefined, path: string) {
   const { local } = yield* withPath(root, path)
   return yield* Effect.acquireRelease(
@@ -174,34 +130,69 @@ const withFile = Effect.fn("Client.open")(function* (root: string | undefined, p
   )
 })
 
-export const makeClient = Effect.fn("Client.create")(function* (config: ClientConfig, root?: string) {
+const makeClient = Effect.fn("Client.create")(function* (config: ClientConfig, root?: string) {
   const sign = yield* signer(config)
   const rpcUrl = config.endpoint + "/v1/rpc"
-  const http = Layer.effect(
-    HttpClient.HttpClient,
-    Effect.map(HttpClient.HttpClient, (client) =>
-      client.pipe(
-        HttpClient.mapRequestEffect((req) =>
-          sign("read").pipe(
-            Effect.orDie,
-            Effect.map((headers) => HttpClientRequest.setHeaders(req, headers)),
-          ),
-        ),
-        HttpClient.transformResponse((effect) =>
-          Effect.provideService(effect, FetchHttpClient.RequestInit, { redirect: "error" }),
-        ),
-        HttpClient.filterStatusOk,
-      ),
+  const transport = (yield* HttpClient.HttpClient).pipe(
+    HttpClient.transformResponse((effect) =>
+      Effect.provideService(effect, FetchHttpClient.RequestInit, { redirect: "error" }),
     ),
-  ).pipe(Layer.provide(FetchHttpClient.layer))
+  )
+  const http = Layer.succeed(
+    HttpClient.HttpClient,
+    transport.pipe(
+      HttpClient.mapRequestEffect((req) =>
+        sign("read").pipe(
+          Effect.orDie,
+          Effect.map((headers) => HttpClientRequest.setHeaders(req, headers)),
+        ),
+      ),
+      HttpClient.filterStatusOk,
+    ),
+  )
   const reader = AgentApi.clientHttp(rpcUrl).pipe(Effect.provide(http))
-  const status = Effect.fn("Client.status")(function* () {
-    const result = yield* request(sign, "read", config.endpoint + "/v1/status", "GET")
-    return yield* Effect.tryPromise({
-      try: async () => decode(Status, await result.json()),
-      catch: networkFailure,
-    })
+  const transfers = HttpClient.withScope(transport)
+  const request = Effect.fn("Client.request")(function* (
+    operation: Operation,
+    url: string,
+    method: "GET" | "POST" | "PUT",
+    body?: Uint8Array | string,
+  ) {
+    const headers = yield* sign(operation)
+    const base = HttpClientRequest.make(method)(url, { headers })
+    const req =
+      body === undefined
+        ? base
+        : typeof body === "string"
+          ? HttpClientRequest.bodyText(base, body, "application/json")
+          : HttpClientRequest.bodyUint8Array(base, body, "application/octet-stream")
+    const response = yield* transfers.execute(req).pipe(Effect.mapError(networkFailure))
+    if (response.status < 200 || response.status >= 300) {
+      const failure = yield* response.json.pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Failure)),
+        Effect.mapError(networkFailure),
+      )
+      return yield* failure
+    }
+    return response
   })
+  const json = Effect.fn("Client.json")(function* <A>(
+    op: Operation,
+    url: string,
+    schema: Schema.Decoder<A>,
+    body?: string,
+  ) {
+    const result = yield* request(op, url, op === "read" ? "GET" : "POST", body)
+    return yield* result.json.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(schema)),
+      Effect.mapError(networkFailure),
+    )
+  }, Effect.scoped)
+  const sendPart = Effect.fn("Client.sendPart")(function* (url: string, bytes: Uint8Array) {
+    const response = yield* request("part", url, "PUT", bytes)
+    yield* response.arrayBuffer.pipe(Effect.mapError(networkFailure))
+  }, Effect.scoped)
+  const status = Effect.fn("Client.status")(() => json("read", config.endpoint + "/v1/status", Status))
   const put = Effect.fn("Client.put")(function* (input: PutInput) {
     const requestId = input.requestId ?? randomUUID()
     const result = Effect.gen(function* () {
@@ -252,7 +243,7 @@ export const makeClient = Effect.fn("Client.create")(function* (config: ClientCo
       })
       yield* unchanged
       const uploads = config.endpoint + "/v1/uploads"
-      const ticket = yield* post(sign, "reserve", uploads, Ticket, JSON.stringify(intent))
+      const ticket = yield* json("reserve", uploads, Ticket, JSON.stringify(intent))
       const url = uploads + "/" + ticket.ticket
       if (!ticket.complete) {
         const existing = new Set(ticket.parts)
@@ -273,11 +264,10 @@ export const makeClient = Effect.fn("Client.create")(function* (config: ClientCo
             catch: localFailure,
           })
           yield* unchanged
-          const part = yield* request(sign, "part", url + "/parts/" + n, "PUT", bytes)
-          yield* Effect.tryPromise({ try: () => part.arrayBuffer(), catch: networkFailure })
+          yield* sendPart(url + "/parts/" + n, bytes)
         }
       }
-      const saved = ticket.saved ?? (yield* post(sign, "finish", url + "/finish", Receipt))
+      const saved = ticket.saved ?? (yield* json("finish", url + "/finish", Receipt))
       if (
         saved.sha256 !== intent.sha256 ||
         saved.bytes !== intent.bytes ||
@@ -318,48 +308,49 @@ export const makeClient = Effect.fn("Client.create")(function* (config: ClientCo
         },
         catch: localFailure,
       })
-    const response = yield* request(sign, "download", endpoint(config, ref), "GET")
-    yield* Effect.addFinalizer(() =>
-      Effect.promise(async () => {
-        await response.body?.cancel().catch(() => {})
-      }),
-    )
-    return yield* Effect.tryPromise({
-      try: async () => {
-        const scratch = join(dirname(dest), ".ratbox-" + randomUUID() + ".partial")
-        const file = await open(scratch, "wx", 0o600)
-        try {
-          const hash = createHash("sha256")
-          let size = 0
-          if (!response.body) throw networkFailure()
-          try {
-            for await (const chunk of response.body) {
-              size += chunk.byteLength
-              if (size > receipt.bytes) throw fail("Integrity", "Response exceeded the revision size.")
-              hash.update(chunk)
-              await file.writeFile(chunk)
-            }
-          } catch (error) {
-            throw Schema.is(Failure)(error) ? error : networkFailure()
-          }
-          if (receipt.ref !== ref || size !== receipt.bytes || hash.digest("hex") !== receipt.sha256)
-            throw fail("Integrity", "Downloaded bytes did not match the selected revision.")
-          await file.sync()
-          await file.close()
-          if (overwrite) await rename(scratch, dest)
-          else await link(scratch, dest)
-          return { ref, path: absolute, bytes: size, sha256: receipt.sha256 }
-        } finally {
+    const response = yield* request("download", endpoint(config, ref), "GET")
+    const scratch = join(dirname(dest), ".ratbox-" + randomUUID() + ".partial")
+    const file = yield* Effect.acquireRelease(
+      Effect.tryPromise({ try: () => open(scratch, "wx", 0o600), catch: localFailure }),
+      (file) =>
+        Effect.promise(async () => {
           await file.close()
           await unlink(scratch).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error
           })
-        }
+        }),
+    )
+    const hash = createHash("sha256")
+    let size = 0
+    yield* response.stream.pipe(
+      Stream.mapError(networkFailure),
+      Stream.runForEach((chunk) => {
+        size += chunk.byteLength
+        if (size > receipt.bytes)
+          return Effect.fail(fail("Integrity", "Response exceeded the revision size."))
+        hash.update(chunk)
+        return Effect.tryPromise({ try: () => file.writeFile(chunk), catch: localFailure })
+      }),
+    )
+    if (receipt.ref !== ref || size !== receipt.bytes || hash.digest("hex") !== receipt.sha256)
+      return yield* fail("Integrity", "Downloaded bytes did not match the selected revision.")
+    yield* Effect.tryPromise({
+      try: async () => {
+        await file.sync()
+        await file.close()
+        if (overwrite) await rename(scratch, dest)
+        else await link(scratch, dest)
       },
       catch: (error) =>
         error instanceof Error && "code" in error && error.code === "EEXIST" ? exists() : localFailure(error),
     })
+    return { ref, path: absolute, bytes: size, sha256: receipt.sha256 }
   }, Effect.scoped)
-  return { put, get, status, http, reader, rpcUrl, sign }
+  return { put, get, status, http, reader, rpcUrl }
 })
-export type Client = Effect.Success<ReturnType<typeof makeClient>>
+export class AgentClient extends Context.Service<
+  AgentClient,
+  Effect.Success<ReturnType<typeof makeClient>>
+>()("Ratbox/AgentClient") {}
+export const clientLayer = (config: ClientConfig, root?: string) =>
+  Layer.effect(AgentClient, makeClient(config, root))

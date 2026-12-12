@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite"
 import * as P from "@alchemy.run/domain/Platform"
-import { Clock, Effect, Layer, Schema, Semaphore, Stream } from "effect"
-import { transaction } from "./database.ts"
+import { Clock, Context, Effect, Layer, Schema, Semaphore, Stream } from "effect"
+import { Database, transaction } from "./database.ts"
 
 const unsupported = () => Effect.die(new Error("Unsupported operation on the Ratbox SQLite host"))
 const Json = Schema.fromJsonString(Schema.Unknown)
@@ -107,59 +107,70 @@ const delivery = Schema.decodeUnknownSync(
   ),
 )
 
-export function makeHost(db: DatabaseSync) {
-  const writer = Semaphore.makeUnsafe(1)
-  const consumer = Semaphore.makeUnsafe(1)
-  let index: P.ProjectionKit | undefined
-  const host: P.ModelHost = {
-    aggregate: (_def, kit) => Effect.succeed(aggregate(db, kit, writer)),
-    projection: (_def, kit) =>
-      Effect.sync(() => {
-        if (kit.name !== "Index") throw new Error("Unexpected projection")
-        index = kit
-        return {
-          receive: unsupported,
-          checkpoints: (key) =>
-            Effect.sync(() => {
-              const source = "DriveFile/" + key
-              const row = db
-                .prepare("SELECT max(seq) AS seq FROM deliveries WHERE source=? AND done=1")
-                .get(source)
-              return { [source]: Number(row?.seq ?? 0) }
-            }),
-        }
-      }),
-    view: unsupported,
-    stream: unsupported,
-    policy: unsupported,
+export class ProjectionQueue extends Context.Service<
+  ProjectionQueue,
+  {
+    readonly processOne: () => Effect.Effect<boolean>
   }
-  const layer = Layer.succeed(P.Platform, {
-    model: (def) =>
-      def.modelName === "Ratbox" && def.sagas.length === 0 ? Effect.succeed(host) : unsupported(),
-  })
-  const processOne = Effect.fn("Storage.project")(function* () {
-    if (!index) return yield* unsupported()
-    const now = yield* Clock.currentTimeMillis
-    const row = db
-      .prepare(
-        "SELECT position,payload,attempts FROM deliveries WHERE done=0 AND retry_at<=? ORDER BY position LIMIT 1",
-      )
-      .get(now)
-    if (!row) return false
-    const item = delivery(row.payload)
-    const position = Number(row.position)
-    yield* index.run(item.key, [{ delivery: item, position: item.seq, at: item.envelope.at }])
-    const pending =
-      db.prepare("SELECT status FROM indexed WHERE ref=?").get(item.key + "@" + item.seq)?.status ===
-      "pending"
-    if (pending) {
-      const retryAt = now + Math.min(300000, 15000 * 2 ** Number(row.attempts))
-      db.prepare("UPDATE deliveries SET attempts=attempts+1,retry_at=? WHERE position=?").run(
-        retryAt,
-        position,
-      )
-    } else db.prepare("UPDATE deliveries SET done=1 WHERE position=?").run(position)
-    return true
-  }, consumer.withPermits(1))
-  return { layer, processOne }
-}
+>()("Ratbox/ProjectionQueue") {}
+
+// The registration callbacks and the delivery queue must share this exact host.
+export const sqlitePlatformLayer = Layer.effectContext(
+  Effect.gen(function* () {
+    const db = yield* Database
+    const writer = yield* Semaphore.make(1)
+    const consumer = yield* Semaphore.make(1)
+    let index: P.ProjectionKit | undefined
+    const host: P.ModelHost = {
+      aggregate: (_def, kit) => Effect.succeed(aggregate(db, kit, writer)),
+      projection: (_def, kit) =>
+        Effect.sync(() => {
+          if (kit.name !== "Index") throw new Error("Unexpected projection")
+          index = kit
+          return {
+            receive: unsupported,
+            checkpoints: (key) =>
+              Effect.sync(() => {
+                const source = "DriveFile/" + key
+                const row = db
+                  .prepare("SELECT max(seq) AS seq FROM deliveries WHERE source=? AND done=1")
+                  .get(source)
+                return { [source]: Number(row?.seq ?? 0) }
+              }),
+          }
+        }),
+      view: unsupported,
+      stream: unsupported,
+      policy: unsupported,
+    }
+    const platform = P.Platform.of({
+      model: (def) =>
+        def.modelName === "Ratbox" && def.sagas.length === 0 ? Effect.succeed(host) : unsupported(),
+    })
+    const processOne = Effect.fn("Storage.project")(function* () {
+      if (!index) return yield* unsupported()
+      const now = yield* Clock.currentTimeMillis
+      const row = db
+        .prepare(
+          "SELECT position,payload,attempts FROM deliveries WHERE done=0 AND retry_at<=? ORDER BY position LIMIT 1",
+        )
+        .get(now)
+      if (!row) return false
+      const item = delivery(row.payload)
+      const position = Number(row.position)
+      yield* index.run(item.key, [{ delivery: item, position: item.seq, at: item.envelope.at }])
+      const pending =
+        db.prepare("SELECT status FROM indexed WHERE ref=?").get(item.key + "@" + item.seq)?.status ===
+        "pending"
+      if (pending) {
+        const retryAt = now + Math.min(300000, 15000 * 2 ** Number(row.attempts))
+        db.prepare("UPDATE deliveries SET attempts=attempts+1,retry_at=? WHERE position=?").run(
+          retryAt,
+          position,
+        )
+      } else db.prepare("UPDATE deliveries SET done=1 WHERE position=?").run(position)
+      return true
+    }, consumer.withPermits(1))
+    return Context.make(P.Platform, platform).pipe(Context.add(ProjectionQueue, { processOne }))
+  }),
+)

@@ -12,9 +12,8 @@ import {
   type Search,
 } from "@ratbox/domain"
 import { Effect, Layer, Schema } from "effect"
-import { revision, transaction } from "./database.ts"
-import { extract, type Extractors } from "./extract.ts"
-import type { Objects } from "./objects.ts"
+import { Database, revision, transaction } from "./database.ts"
+import { Extractor } from "./extract.ts"
 
 const decodeInspect = Schema.decodeUnknownSync(Inspection)
 const decodeResults = Schema.decodeUnknownSync(Results)
@@ -105,27 +104,33 @@ function indexRows(
   })
 }
 
-export function catalogLayer(
-  db: DatabaseSync,
-  store: Objects,
-  extractors: Extractors & { readonly endpoint?: string },
-) {
-  return Layer.succeed(Catalog, {
-    inspect: Effect.fn("Catalog.inspect")(function* (value) {
-      const ref = pinnedRef(extractors.endpoint, value)
-      if (!ref) return yield* new NotFound()
-      const entry = yield* Effect.try({ try: () => inspect(db, ref), catch: () => new IndexUnavailable() })
-      if (!entry) return yield* new NotFound()
-      return entry
+export const catalogLayer = (endpoint?: string) =>
+  Layer.effect(
+    Catalog,
+    Effect.gen(function* () {
+      const db = yield* Database
+      const extractor = yield* Extractor
+      return Catalog.of({
+        inspect: Effect.fn("Catalog.inspect")(function* (value) {
+          const ref = pinnedRef(endpoint, value)
+          if (!ref) return yield* new NotFound()
+          const entry = yield* Effect.try({
+            try: () => inspect(db, ref),
+            catch: () => new IndexUnavailable(),
+          })
+          if (!entry) return yield* new NotFound()
+          return entry
+        }),
+        find: Effect.fn("Catalog.find")(function* (input) {
+          return yield* Effect.try({ try: () => search(db, input), catch: () => new IndexUnavailable() })
+        }),
+        index: Effect.fn("Catalog.index")(function* (event) {
+          const entry = revision(db, event.receipt.ref)
+          if (!entry || entry.key !== event.key)
+            return yield* Effect.die(new Error("Invalid projection source"))
+          const result = yield* extractor.extract(event)
+          indexRows(db, event, entry.position, result.status, result.pages)
+        }),
+      })
     }),
-    find: Effect.fn("Catalog.find")(function* (input) {
-      return yield* Effect.try({ try: () => search(db, input), catch: () => new IndexUnavailable() })
-    }),
-    index: Effect.fn("Catalog.index")(function* (event) {
-      const entry = revision(db, event.receipt.ref)
-      if (!entry || entry.key !== event.key) return yield* Effect.die(new Error("Invalid projection source"))
-      const result = yield* Effect.promise(() => extract(event, store, extractors))
-      indexRows(db, event, entry.position, result.status, result.pages)
-    }),
-  })
-}
+  )

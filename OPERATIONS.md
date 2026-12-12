@@ -39,11 +39,13 @@ For MCP, configure the installed binary as the stdio command, with arguments `["
 
 ## Storage and trust boundaries
 
+Choose [a storage adapter](STORAGE.md) for the original bytes. All deployments keep the SQLite ledger and search index on persistent local storage. The following table describes the reference SeaweedFS installation. A filesystem or hosted bucket installation can skip the NAS and storage gateway steps.
+
 | Component       | Binding and persistence                                                                                                                                                                                                                 |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Client          | Private HTTPS on the tailnet. The configured host and optional `/ratbox` prefix form the signing audience.                                                                                                                              |
 | Application     | Linux user service, loopback HTTP port 18871, one writer. Data lives in `~/.local/share/ratbox/domain.sqlite` and its SQLite sidecars. Directory mode 0700 and process umask 0077.                                                      |
-| Operator        | `~/.config/ratbox/server.json` contains S3 credentials. `grants.json` contains the current trusted public documents. The service rereads them per request.                                                                              |
+| Operator        | `~/.config/ratbox/server.json` contains storage settings and may contain credentials. `grants.json` contains the current trusted public documents. The service rereads them per request.                                                |
 | Storage gateway | A distinct private LAN listener on TCP 19234. The Go process requires TLS 1.3 and the application host’s peer address. The client trusts its public certificate. The only allowed paths are the Ratbox bucket and opaque original keys. |
 | NAS             | Docker publishes S3 only on NAS loopback port 19233. Master, filer and volume services stay private. NAS-local `data/` holds both object data and filer metadata. `settings/`, `run/` and `tls/` have separate mounts.                  |
 
@@ -51,7 +53,7 @@ The service is the only intended NAS client. The gateway retains S3 signature ch
 
 ## First installation
 
-Use this section only for a new deployment. Existing installations use the upgrade steps below. The scripts configure Ratbox components only. They do not create network grants, DNS, accounts or persistent jobs outside the service.
+Use this section only for a new SeaweedFS NAS deployment. For other adapters, use the [storage guide](STORAGE.md). Existing installations use the upgrade steps below. The scripts configure Ratbox components only. They do not create network grants, DNS, accounts or persistent jobs outside the service.
 
 ### Prepare the NAS
 
@@ -111,7 +113,7 @@ server="$config/server.json"
 ### Upgrade and rollback
 
 - Take a verified snapshot first. Keep the old executable and unit. Install the new bundle on the service and clients, compare checksums and restart `ratbox.service`. A running MCP session uses its original process until relaunched.
-- Schema version 2 adds extraction retry state. Version 1 upgrades transactionally on open. An older binary may reject the newer database. Roll back to a compatible executable, or restore the pre-upgrade snapshot in isolation and account for any later writes before cutover.
+- Schema version 3 binds the ledger to the configured storage target and stores multipart provider handles separately from new domain events. Versions 1 and 2 upgrade on open. Keep the original settings and storage reachable for the first start. Untagged settings select SeaweedFS. Version 2 added extraction retry state. The earlier executable rejects a version 3 ledger. Keep a pre-upgrade copy and account for all later writes before rollback.
 - The NAS data directory must survive container replacement. Stop only the two Ratbox containers and allow up to 90 seconds for SeaweedFS. Preserve `data/`, `settings/`, `run/` and `tls/` and their owners. Retain the old container image for rollback. Never run two stores against the same data directory. The initial volume plan is 64 volumes of 8 GiB, about 512 GiB nominal capacity before overhead. Monitor capacity independently of NAS free space.
 
 ## Check and recover
@@ -124,12 +126,12 @@ ratbox --config "$server" audit
 ratbox --config "$server" audit --verify
 ```
 
-The first command compares the ledger with a paginated bucket listing and counts unfinished multipart sessions. The second reads all committed objects and checks byte counts and SHA-256 digests. A completed report can contain nonzero findings. Inspect `missing`, `unpublished`, `unknown`, `multipart`, `pending` and `failed`. Missing refs and unmatched keys are limited to 20 examples each. For a stable inventory, run when transfers are quiet. Neither operation removes data.
+The first command compares the ledger with a streamed inventory of originals and counts unfinished multipart sessions. The second reads all committed objects and checks byte counts and SHA-256 digests. A completed report can contain nonzero findings. Inspect `missing`, `unpublished`, `unknown`, `multipart`, `pending` and `failed`. Missing refs and unmatched keys are limited to 20 examples each. For a stable inventory, run when transfers are quiet. Neither operation removes data.
 
 - A disconnected writer can retry with the original request ID. A completed object without an acknowledgement is verified and finalized, or the existing receipt is returned. An abandoned upload or stale writer can leave an unpublished object. Review the reservation and any protected snapshots before considering any removal.
 - If the application is healthy and storage is down, `inspect` and previously indexed results remain available. Restore storage connectivity, check the pinned certificate, and retry. A transient outage during extraction leaves metadata and schedules another attempt. Permanent parser failures are marked `failed`. Correct the parser setup before replaying the index.
 - If an operator died while editing grants, first confirm no update is active, check the current public grants and preserve a copy. Only then remove an abandoned `grants.json.lock` file. The grant document itself is replaced atomically.
-- If the database is missing and the bucket is populated, service startup fails. Locate the correct ledger or perform a verified restore. Never initialize an unrelated ledger against existing objects.
+- If the database is missing and the store is populated, or the configured target differs from the ledger binding, startup fails with `RestoreConflict`. Locate the correct ledger or perform a verified restore. Never initialize an unrelated ledger against existing objects.
 
 To rebuild only the derived index, stop the application and replay the durable publication deliveries.
 
@@ -157,7 +159,7 @@ Copy the finished directory to protected independent storage for disaster recove
 
 ### Restore into isolation
 
-Use a new empty bucket and an unused database path, separate from the running deployment. The restore identity needs bucket read, write and list privileges. Set `restoreServer` to a separate configuration file. Provide a reviewed grant list, initially `[]` if necessary. Keep the restored service private until the permissions and data have been checked. Use another port during a test restore.
+Use a new empty store and an unused database path, separate from the running deployment. The target may use [a different adapter](STORAGE.md#move-a-drive). The restore process needs read, write and list access to that target. Set `restoreServer` to a separate configuration file. Provide a reviewed grant list, initially `[]` if necessary. Keep the restored service private until the permissions and data have been checked. Use another port during a test restore.
 
 ```sh
 ratbox --config "$restoreServer" init-store
@@ -166,6 +168,6 @@ ratbox --config "$restoreServer" audit --verify
 ratbox --config "$restoreServer" serve
 ```
 
-Restore verifies the manifest digest, ledger integrity, membership and object digests before writing. It verifies the uploaded objects again and installs the recovered database only after the copies succeed. It clears partial upload receipts and rebuilds search on startup. If an upload to the new bucket fails, preserve the incomplete target for review and retry into another empty target.
+Restore verifies the manifest digest, ledger integrity, membership and object digests before writing. It verifies the uploaded objects again and installs the recovered database only after the copies succeed. It binds the copied ledger to the new target, clears partial upload receipts and provider sessions, and rebuilds search on startup. Retry unfinished transfers with their original request IDs and exact inputs. If an upload to the new store fails, preserve the incomplete target for review and retry into another empty target.
 
 Before cutover, enroll a test agent, retry a known receipt, fetch an old revision and compare its hash, follow a derived file to its input, confirm a revoked identity is denied and check that the indexing queue drains. Switch the private application route only after these checks pass. Retain the previous store and ledger until the recovery has been accepted.
