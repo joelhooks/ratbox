@@ -1,0 +1,19 @@
+[Unit]
+Description=Ratbox agent file service
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/ratbox/ratbox.mjs serve --config %h/.config/ratbox/server.json
+WorkingDirectory=%h/.local/share/ratbox
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+UMask=0077
+MemoryMax=2G
+TasksMax=128
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=default.target

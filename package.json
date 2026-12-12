@@ -1,0 +1,30 @@
+{
+  "name": "ratbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "turbo run build --summarize",
+    "check": "turbo run check --summarize && oxfmt --check .",
+    "test": "turbo run test --summarize",
+    "verify": "turbo run check build test --summarize && oxlint scripts infra apps/ratbox/build.mjs --deny-warnings && oxfmt --check . && pnpm test:infra",
+    "format": "oxfmt --write .",
+    "ratbox": "node apps/ratbox/dist/ratbox.mjs",
+    "dev": "node apps/ratbox/src/main.ts",
+    "test:seaweed": "node scripts/seaweed-test.mjs",
+    "test:infra": "node scripts/infra-test.mjs && cd infra/store-edge && go test ./... && go vet ./...",
+    "verify:all": "pnpm verify && pnpm test:seaweed"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@yielded/effect-tsrs": "0.2.3",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "turbo": "2.11.13",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=24.18.0"
+  },
+  "packageManager": "pnpm@11.29.0"
+}

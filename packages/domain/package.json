@@ -1,0 +1,24 @@
+{
+  "name": "@ratbox/domain",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit && oxlint src test --deny-warnings && bash ../../scripts/effect-check.sh",
+    "build": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@alchemy.run/domain": "2.0.0-beta.87",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.2.0"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.2.0",
+    "vitest": "5.1.2"
+  }
+}

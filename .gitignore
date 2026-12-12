@@ -1,0 +1,33 @@
+node_modules/
+dist/
+coverage/
+.env*
+!.env.schema
+.turbo/
+.agent-sources/
+.state/
+*.tsbuildinfo
+*.sqlite*
+
+/handoffs/
+*.key
+*.pem
+*.crt
+*.partial
+
+# Local identities, storage credentials and deployment state
+/.config/ratbox/
+client.json
+server.json
+grants.json
+grants.json.lock
+s3.json
+bootstrap/init.json
+bootstrap/initial-store.json
+bootstrap/service-store.json
+
+# Local handoff and backup metadata
+receipt.json
+*.receipt.json
+matches.json
+*-public.json

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "globalDependencies": ["tsconfig.base.json", "scripts/effect-check.sh"],
+  "tasks": {
+    "check": {
+      "dependsOn": ["^check"]
+    },
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"]
+    },
+    "test": {
+      "dependsOn": ["build"],
+      "cache": false
+    },
+    "@ratbox/domain#build": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    }
+  }
+}

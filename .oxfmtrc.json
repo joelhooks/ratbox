@@ -1,0 +1,12 @@
+{
+  "semi": false,
+  "printWidth": 110,
+  "ignorePatterns": [
+    "pnpm-lock.yaml",
+    "**/dist/**",
+    ".state/**",
+    ".agent-sources/**",
+    "handoffs/**",
+    "**/.turbo/**"
+  ]
+}
