@@ -37,7 +37,7 @@ final class RatboxStaging: Sendable {
         return name
     }
 
-    func copy(_ source: URL, suggested: String?, type: UTType?) throws -> RatboxFile {
+    func copy(_ source: URL, context: RatboxShareName? = nil, type: UTType? = nil) throws -> RatboxFile {
         guard source.isFileURL else { throw RatboxIssue.unsupported }
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
@@ -51,7 +51,8 @@ final class RatboxStaging: Sendable {
                 [.protectionKey: FileProtectionType.complete], ofItemAtPath: local.path)
             let fileType = UTType(filenameExtension: source.pathExtension)
             let specific = type?.preferredMIMEType == nil || type == .data ? fileType : type
-            let name = displayName(suggested ?? source.lastPathComponent, fallback: "File", type: specific)
+            let proposed = context?.representation(source.lastPathComponent, type: specific ?? type, local: local)
+            let name = displayName(proposed ?? source.lastPathComponent, fallback: "File", type: specific)
             let mime =
                 specific?.preferredMIMEType
                 ?? UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType
@@ -63,15 +64,13 @@ final class RatboxStaging: Sendable {
     }
 
     func text(_ text: String, name: String) throws -> RatboxFile {
-        let title = name as NSString
-        let rich = ["rtf", "rtfd"].contains(title.pathExtension.lowercased())
-        return try write(Data(text.utf8), name: rich ? title.deletingPathExtension + ".txt" : name, type: .plainText)
+        try write(Data(text.utf8), name: name, type: .plainText)
     }
 
     func write(_ bytes: Data, name: String, type: UTType) throws -> RatboxFile {
         let local = directory.appendingPathComponent(UUID().uuidString)
         try bytes.write(to: local, options: [.atomic, .completeFileProtection])
-        let display = displayName(name, fallback: type == .plainText ? "Text.txt" : "File", type: type)
+        let display = displayName(name, fallback: "File", type: type)
         return try RatboxFile(
             url: local, name: display, mediaType: type.preferredMIMEType ?? "application/octet-stream")
     }
@@ -93,12 +92,15 @@ struct RatboxSelection {
         for item in items {
             try Task.checkCancellation()
             let attachments = item.attachments ?? []
+            let title = item.attributedTitle?.string
+            let caption = item.attributedContentText?.string
             var readable = [RatboxFile]()
             for provider in attachments {
                 index += 1
                 progress(index, total)
                 try Task.checkCancellation()
-                if let file = try await load(provider, staging: staging) {
+                let context = RatboxShareName(suggested: provider.suggestedName, title: title, caption: caption)
+                if let file = try await load(provider, context: context, staging: staging) {
                     readable.append(file)
                 } else {
                     skipped += 1
@@ -106,11 +108,12 @@ struct RatboxSelection {
             }
             // A body can be the only readable content, a caption on a separate
             // document, or an exact duplicate of a text provider.
-            if let body = item.attributedContentText?.string, !body.isEmpty {
+            if let body = caption, !body.isEmpty {
                 let bytes = Data(body.utf8)
                 let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
                 if !readable.contains(where: { $0.sha256 == hash && $0.mediaType == "text/plain" }) {
-                    files.append(try staging.write(bytes, name: "Text.txt", type: .plainText))
+                    let name = RatboxShareName(suggested: nil, title: title).text(body)
+                    files.append(try staging.write(bytes, name: name, type: .plainText))
                 }
             } else if attachments.isEmpty {
                 skipped += 1
@@ -143,12 +146,13 @@ struct RatboxSelection {
         }
     }
 
-    private static func load(_ provider: NSItemProvider, staging: RatboxStaging) async throws -> RatboxFile? {
+    private static func load(_ provider: NSItemProvider, context: RatboxShareName, staging: RatboxStaging) async throws
+        -> RatboxFile?
+    {
         let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
-        let name = provider.suggestedName
         if types.contains(.fileURL),
             let file = try await attempt({
-                try await url(provider, staging: staging, fileOnly: true)
+                try await url(provider, staging: staging, link: nil)
             })
         {
             return file
@@ -161,7 +165,7 @@ struct RatboxSelection {
         }
         // Prefer an actual named document (including RTF/HTML) or original media.
         // For a note offered in multiple forms, favor its searchable text over a package.
-        let named = name.flatMap { UTType(filenameExtension: ($0 as NSString).pathExtension) }
+        let named = context.suggested.flatMap { UTType(filenameExtension: ($0 as NSString).pathExtension) }
         let originals = documents.filter { type in
             guard type != .data, type != .image, !rich.contains(type) else { return false }
             if type == named || type.conforms(to: .image) || type.conforms(to: .audiovisualContent) || type == .pdf {
@@ -171,14 +175,14 @@ struct RatboxSelection {
         }
         for type in originals {
             if let file = try await attempt({
-                try await file(provider, type: type, suggested: name, staging: staging)
+                try await file(provider, type: type, context: context, staging: staging)
             }) {
                 return file
             }
         }
 
         if !types.contains(.fileURL), types.contains(where: { $0.conforms(to: .url) }),
-            let link = try await attempt({ try await url(provider, staging: staging, fileOnly: false) })
+            let link = try await attempt({ try await url(provider, staging: staging, link: context) })
         {
             return link
         }
@@ -186,14 +190,14 @@ struct RatboxSelection {
         for type in namedRich + plain + rich.filter({ $0 != named }) {
             if let note = try await attempt({
                 try await text(
-                    provider, type: type, suggested: name, document: namedRich.contains(type), staging: staging)
+                    provider, type: type, context: context, document: namedRich.contains(type), staging: staging)
             }) {
                 return note
             }
         }
         if !plain.isEmpty || !rich.isEmpty,
             let note = try await attempt({
-                try await textObject(provider, rich: !rich.isEmpty, suggested: name, staging: staging)
+                try await textObject(provider, rich: !rich.isEmpty, context: context, staging: staging)
             })
         {
             return note
@@ -202,14 +206,14 @@ struct RatboxSelection {
         // a keyed archive. Encode a real image only if no original format worked.
         if types.contains(.image),
             let image = try await attempt({
-                try await image(provider, suggested: name, staging: staging)
+                try await image(provider, context: context, staging: staging)
             })
         {
             return image
         }
         for type in documents where !originals.contains(type) {
             if let file = try await attempt({
-                try await file(provider, type: type, suggested: name, staging: staging)
+                try await file(provider, type: type, context: context, staging: staging)
             }) {
                 return file
             }
@@ -220,19 +224,19 @@ struct RatboxSelection {
     // Across an app boundary the file representation of a string can be a keyed
     // archive. Read the original value, never a serialized object disguised as .txt.
     private static func text(
-        _ provider: NSItemProvider, type: UTType, suggested: String?, document: Bool, staging: RatboxStaging
+        _ provider: NSItemProvider, type: UTType, context: RatboxShareName, document: Bool, staging: RatboxStaging
     ) async throws -> RatboxFile {
         try await withCheckedThrowingContinuation { cont in
             provider.loadItem(forTypeIdentifier: type.identifier, options: nil) { item, _ in
                 cont.resume(
                     with: Result {
                         if let url = item as? URL, url.isFileURL {
-                            return try staging.copy(url, suggested: suggested, type: type)
+                            return try staging.copy(url, context: context, type: type)
                         }
                         let value: String?
                         if let attributed = item as? NSAttributedString {
                             value = attributed.string
-                        } else if document, let bytes = item as? Data, let suggested {
+                        } else if document, let bytes = item as? Data, let suggested = context.suggested {
                             return try staging.write(bytes, name: suggested, type: type)
                         } else if let bytes = item as? Data, type == .text || type.conforms(to: .plainText) {
                             if bytes.starts(with: [255, 254]) || bytes.starts(with: [254, 255]) {
@@ -245,13 +249,15 @@ struct RatboxSelection {
                             value = item as? String
                         }
                         guard let value, !value.isEmpty else { throw RatboxIssue.unsupported }
-                        return try staging.text(value, name: suggested ?? "Text.txt")
+                        return try staging.text(value, name: context.text(value))
                     })
             }
         }
     }
 
-    private static func textObject(_ provider: NSItemProvider, rich: Bool, suggested: String?, staging: RatboxStaging)
+    private static func textObject(
+        _ provider: NSItemProvider, rich: Bool, context: RatboxShareName, staging: RatboxStaging
+    )
         async throws -> RatboxFile
     {
         let value: String? = await withCheckedContinuation { cont in
@@ -268,10 +274,10 @@ struct RatboxSelection {
             }
         }
         guard let value, !value.isEmpty else { throw RatboxIssue.unsupported }
-        return try staging.text(value, name: suggested ?? "Text.txt")
+        return try staging.text(value, name: context.text(value))
     }
 
-    private static func image(_ provider: NSItemProvider, suggested: String?, staging: RatboxStaging) async throws
+    private static func image(_ provider: NSItemProvider, context: RatboxShareName, staging: RatboxStaging) async throws
         -> RatboxFile
     {
         try await withCheckedThrowingContinuation { cont in
@@ -279,19 +285,18 @@ struct RatboxSelection {
                 cont.resume(
                     with: Result {
                         if let url = item as? URL, url.isFileURL {
-                            return try staging.copy(url, suggested: suggested, type: .image)
+                            return try staging.copy(url, context: context, type: .image)
                         }
                         guard let image = item as? UIImage, let bytes = image.pngData() else {
                             throw RatboxIssue.unsupported
                         }
-                        let base = (suggested as NSString?)?.deletingPathExtension ?? "Image"
-                        return try staging.write(bytes, name: base + ".png", type: .png)
+                        return try staging.write(bytes, name: context.image(), type: .png)
                     })
             }
         }
     }
 
-    private static func url(_ provider: NSItemProvider, staging: RatboxStaging, fileOnly: Bool) async throws
+    private static func url(_ provider: NSItemProvider, staging: RatboxStaging, link: RatboxShareName?) async throws
         -> RatboxFile
     {
         try await withCheckedThrowingContinuation { cont in
@@ -299,17 +304,17 @@ struct RatboxSelection {
                 cont.resume(
                     with: Result {
                         guard let url = object as? URL else { throw RatboxIssue.unsupported }
-                        if url.isFileURL { return try staging.copy(url, suggested: nil, type: nil) }
-                        guard !fileOnly, ["http", "https"].contains(url.scheme?.lowercased()), url.host != nil,
+                        if url.isFileURL { return try staging.copy(url) }
+                        guard let link, ["http", "https"].contains(url.scheme?.lowercased()), url.host != nil,
                             url.user == nil, url.password == nil
                         else { throw RatboxIssue.unsupported }
-                        return try staging.text(url.absoluteString, name: "Link.txt")
+                        return try staging.text(url.absoluteString, name: link.link(url))
                     })
             }
         }
     }
 
-    private static func file(_ provider: NSItemProvider, type: UTType, suggested: String?, staging: RatboxStaging)
+    private static func file(_ provider: NSItemProvider, type: UTType, context: RatboxShareName, staging: RatboxStaging)
         async throws -> RatboxFile
     {
         try await withCheckedThrowingContinuation { cont in
@@ -317,7 +322,7 @@ struct RatboxSelection {
                 cont.resume(
                     with: Result {
                         guard let url else { throw RatboxIssue.unsupported }
-                        return try staging.copy(url, suggested: suggested, type: type)
+                        return try staging.copy(url, context: context, type: type)
                     })
             }
         }

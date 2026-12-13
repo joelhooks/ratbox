@@ -4,7 +4,7 @@ Add **Save to Ratbox** to the iOS share sheet. Share a file, tap **Save & copy l
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="Images/share-dark.png">
-  <img src="Images/share-light.png" width="688" alt="Save to Ratbox beside Save to Files in the iOS actions row, then the pink-box rat and a preview of Text.txt in the card">
+  <img src="Images/share-light.png" width="688" alt="Save to Ratbox beside Save to Files in the iOS actions row, then the pink-box rat and a preview of Sourdough log 🐀.txt in the card">
 </picture>
 
 The [XcodeGen project](project.yml) includes a small host app and a native Swift 6 Action Extension. You can build and preview it without Rat King, Node, a server or an Apple signing team.
@@ -24,7 +24,7 @@ open Ratbox.xcodeproj
 
 1. Select the **Ratbox** scheme and an iPhone simulator. Press **⌘R** to run the host app.
 2. Tap **Share sample text**. Look for the monochrome rat beside **Save to Files** in the actions row. Tap **View More** if the action is hidden.
-3. Choose **Save to Ratbox**. You should see “Hello from Ratbox!” in `Text.txt` (18 bytes). The simulator stops at preview because uploads require the phone’s Secure Enclave.
+3. Choose **Save to Ratbox**. You should see `Sourdough log 🐀.txt` (33 bytes) and both lines of the note. The simulator stops at preview because uploads require the phone’s Secure Enclave.
 
 Press **⌘U** to run the [tests](Tests/RatboxShareTests.swift). They exercise the embedded action and artwork, mixed selections, signing, interrupted uploads, receipt checks and clipboard behavior with an in-memory service.
 
@@ -62,7 +62,9 @@ ratbox --config "$server" grant --actor "$actor" --public phone-public.json --ac
 
 ## Hand a file to an agent
 
-- Share one or more photos, videos, PDFs or other files. Sharing a Safari URL saves its text as `Link.txt`. To preserve the page as a PDF, open **Print** and share the PDF preview.
+- Share one or more photos, videos, PDFs or other files. To preserve a web page as a PDF, open **Print** and share the PDF preview.
+- Check the filename before saving. For shared text, Ratbox uses a meaningful suggested name, the share title or the first useful line. A note starting with `# Sourdough log 🐀` becomes `Sourdough log 🐀.txt`. Agents can search for that name. Files shared directly from Files keep their original names. An unnamed attachment can use the note’s title.
+- Web links use the page title or hostname, such as `docs.example.org.txt`. Ratbox stores the full URL in the file and never fetches the page to name it. Generated names stay short and use a date and time when there’s no usable text.
 - In Apple Notes, open **Share**, choose **Send Copy**, then **Save to Ratbox**. Check the text preview before saving. The card uses UTF-8 when Notes supplies a text copy. Formatting may be lost and an iCloud collaboration link only shares the URL. Use the Print preview to share a PDF when layout matters.
 - A note can include separate files. If an item is unavailable, the card lists what it can save and warns you before upload. If nothing readable comes through, share selected text or tap **Paste** to preview text you already copied. You still choose when to save.
 - Keep the card open during transfer. **Retry** reuses accepted parts and skips finished files in this session. Closing the sheet ends the transfer. Files already saved remain in the shared space.

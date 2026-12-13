@@ -225,7 +225,7 @@ final class RatboxShareTests: XCTestCase {
         let staging = try RatboxStaging()
         let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }.files
         let file = try XCTUnwrap(files.first)
-        XCTAssertEqual(file.name, "Text.txt")
+        XCTAssertEqual(file.name, "Hello from Ratbox! 🐀.txt")
         XCTAssertEqual(file.mediaType, "text/plain")
         XCTAssertEqual(try Data(contentsOf: file.url), text)
     }
@@ -255,7 +255,8 @@ final class RatboxShareTests: XCTestCase {
         let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }.files
         try FileManager.default.removeItem(at: pdf)
         try FileManager.default.removeItem(at: binary)
-        XCTAssertEqual(files.map(\.name), ["Print.pdf", "odd.unknown-binary", "Link.txt", "Text.txt"])
+        XCTAssertEqual(
+            files.map(\.name), ["Print.pdf", "odd.unknown-binary", "page.example.invalid.txt", "a note 🐀.txt"])
         XCTAssertEqual(
             files.map(\.mediaType), ["application/pdf", "application/octet-stream", "text/plain", "text/plain"])
         XCTAssertEqual(
@@ -267,6 +268,144 @@ final class RatboxShareTests: XCTestCase {
             _ = try await RatboxSelection.prepare([rejected], staging: staging) { _, _ in }
             XCTFail("A directory is not a file")
         } catch { XCTAssertEqual(error as? RatboxIssue, .unsupported) }
+    }
+
+    func testNotesUseTheSuppliedTitleOrFirstUsefulLineAndKeepTheOriginalText() async throws {
+        let staging = try RatboxStaging()
+        let body = "\n\n#   Sourdough log 🐀\nFold at 10:30.\n"
+        for (suggestion, title, expected) in [
+            (nil, nil, "Sourdough log 🐀.txt"),
+            ("Text.txt", "Sunday / Kitchen", "Sunday - Kitchen.txt"),
+            ("Untitled", "New Note", "Sourdough log 🐀.txt"),
+            ("Grocery list.txt", "Sunday", "Grocery list.txt"),
+            ("Text", "Release v2.1", "Release v2.1.txt"),
+            ("Notes.rtf", "Travel ideas", "Travel ideas.txt"),
+        ] as [(String?, String?, String)] {
+            let item = NSExtensionItem()
+            item.attributedContentText = NSAttributedString(string: body)
+            item.attributedTitle = title.map { NSAttributedString(string: $0) }
+            let provider = NSItemProvider(object: body as NSString)
+            provider.suggestedName = suggestion
+            item.attachments = [provider]
+            let selection = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+            XCTAssertEqual(selection.files.map(\.name), [expected])
+            let file = try XCTUnwrap(selection.files.first)
+            XCTAssertEqual(file.intent["name"], .string(expected))
+            XCTAssertEqual(try Data(contentsOf: file.url), Data(body.utf8))
+            XCTAssertEqual(file.url.deletingLastPathComponent(), staging.directory)
+            XCTAssertNotEqual(file.url.lastPathComponent, file.name)
+        }
+    }
+
+    func testPastedAndAttributedTextUsesAShortSafeNameEvenWithMessyHeadings() async throws {
+        let staging = try RatboxStaging()
+        let note = NSExtensionItem()
+        for (body, expected) in [
+            (" \r\n---\r\n- [ ]   Pick   up   milk\nTomorrow", "Pick up milk.txt"),
+            ("## Launch: Q3 / Q4?\ninternal notes", "Launch - Q3 - Q4.txt"),
+            ("..\\..//Folder \t plans\t\nLater", "Folder plans.txt"),
+            ("Plan.txt\nA second line", "Plan.txt"),
+            ("A new note!\nhttps://example.invalid/?private=1", "A new note.txt"),
+            ("https://docs.example.invalid/path?q=private#section", "docs.example.invalid.txt"),
+        ] {
+            note.attributedContentText = NSAttributedString(string: body)
+            let offered = try XCTUnwrap(note.attributedContentText?.string)
+            let selection = try await RatboxSelection.prepare([note], staging: staging) { _, _ in }
+            XCTAssertEqual(selection.files.map(\.name), [expected])
+            XCTAssertEqual(try selection.files.map { try Data(contentsOf: $0.url) }, [Data(offered.utf8)])
+        }
+        for prefix in ["very long ", "🐀", "旅行", "👨‍👩‍👧‍👦", "e\u{301}", "x" + String(repeating: "\u{301}", count: 280)] {
+            let body = String(repeating: prefix, count: 300) + "\nDo not include this"
+            note.attributedContentText = NSAttributedString(string: body)
+            let result = try await RatboxSelection.prepare([note], staging: staging) { _, _ in }
+            let file = try XCTUnwrap(result.files.first)
+            XCTAssertTrue(file.name.hasSuffix(".txt"))
+            XCTAssertFalse(file.name.hasSuffix(".txt.txt"))
+            XCTAssertFalse(file.name.contains("Do not include"))
+            XCTAssertLessThanOrEqual(file.name.utf8.count, 255)
+            XCTAssertLessThanOrEqual(file.name.count, 80)
+            XCTAssertEqual(try Data(contentsOf: file.url), Data(try XCTUnwrap(note.attributedContentText).string.utf8))
+        }
+    }
+
+    func testLinksUseThePageTitleOrHostnameAndRealFileNamesStayIntact() async throws {
+        let staging = try RatboxStaging()
+        let page = try XCTUnwrap(URL(string: "https://docs.example.invalid/invite/secret-key?token=private#section"))
+        let file = staging.directory.appendingPathComponent("Text.txt")
+        let bytes = Data("Not the file name".utf8)
+        try bytes.write(to: file)
+        for (title, expected) in [
+            ("Field guide", "Field guide.txt"),
+            ("Link.txt", "docs.example.invalid.txt"),
+            (page.absoluteString, "docs.example.invalid.txt"),
+        ] {
+            let item = NSExtensionItem()
+            item.attributedTitle = NSAttributedString(string: title)
+            item.attachments = [NSItemProvider(object: page as NSURL), NSItemProvider(object: file as NSURL)]
+            let selection = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+            XCTAssertEqual(selection.files.map(\.name), [expected, "Text.txt"])
+            XCTAssertEqual(
+                try selection.files.map { try Data(contentsOf: $0.url) }, [Data(page.absoluteString.utf8), bytes])
+        }
+    }
+
+    func testTemporaryTextFilesAndUntitledImagesCanUseTheShareContext() async throws {
+        let staging = try RatboxStaging()
+        let source = staging.directory.appendingPathComponent("Text.txt")
+        let bytes = Data("Garden beds\r\nMove seedlings today.\r\n".utf8)
+        try bytes.write(to: source)
+        let provider = NSItemProvider()
+        provider.suggestedName = "Text.txt"
+        provider.registerFileRepresentation(
+            forTypeIdentifier: UTType.plainText.identifier, fileOptions: [], visibility: .all
+        ) { reply in
+            reply(source, false, nil)
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [provider]
+        let result = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(result.files.map(\.name), ["Garden beds.txt"])
+        XCTAssertEqual(try result.files.map { try Data(contentsOf: $0.url) }, [bytes])
+
+        let png = NSItemProvider()
+        png.suggestedName = "Image.png"
+        let image = Data([137, 80, 78, 71])
+        png.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { reply in
+            reply(image, nil)
+            return nil
+        }
+        item.attributedTitle = NSAttributedString(string: "Summer garden")
+        item.attachments = [provider, png]
+        let titled = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(titled.files.map(\.name), ["Summer garden.txt", "Summer garden.png"])
+        XCTAssertEqual(try titled.files.map { try Data(contentsOf: $0.url) }, [bytes, image])
+
+        item.attributedContentText = NSAttributedString(string: "Watering schedule\nEvery Tuesday")
+        let separate = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(separate.files.map(\.name), ["Summer garden.txt", "Garden beds.txt", "Summer garden.png"])
+        item.attributedTitle = nil
+        let untitled = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(
+            untitled.files.map(\.name), ["Watering schedule.txt", "Garden beds.txt", "Watering schedule.png"])
+    }
+
+    func testNamedTextDocumentsStayNamedAndLinksInHeadingsDoNotExposeTheFullURL() async throws {
+        let staging = try RatboxStaging()
+        for (suggestion, body, expected) in [
+            ("Outline.md", "## My notes", "Outline.md"),
+            ("Journal.txt", "This is the first line", "Journal.txt"),
+            ("Untitled.txt", "Read https://example.invalid/private?q=secret later", "Read example.invalid later.txt"),
+            ("Text.txt", "Changelog v1.2.txt", "Changelog v1.2.txt"),
+        ] {
+            let provider = NSItemProvider(object: body as NSString)
+            provider.suggestedName = suggestion
+            let item = NSExtensionItem()
+            item.attachments = [provider]
+            let selection = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+            XCTAssertEqual(selection.files.map(\.name), [expected])
+            XCTAssertEqual(try selection.files.map { try Data(contentsOf: $0.url) }, [Data(body.utf8)])
+        }
     }
 
     func testNoteBodySurvivesBrokenRichFormatAndAwkwardTitles() async throws {
@@ -411,7 +550,7 @@ final class RatboxShareTests: XCTestCase {
             let result = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
             XCTAssertEqual(
                 result.files.map(\.mediaType), ["text/plain"], provider.registeredTypeIdentifiers.description)
-            XCTAssertEqual(result.files.map(\.name), [provider === titled ? "Agenda.txt" : "Text.txt"])
+            XCTAssertEqual(result.files.map(\.name), [provider === titled ? "Agenda.txt" : "Legacy note 🐀.txt"])
             XCTAssertEqual(try result.files.map { try Data(contentsOf: $0.url) }, [Data(note.string.utf8)])
         }
     }

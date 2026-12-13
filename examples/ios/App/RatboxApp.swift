@@ -23,7 +23,7 @@ struct RatboxApp: App {
                         "The first time you save, use **Copy public identity** to request write access from your Ratbox operator."
                     )
                     .foregroundStyle(.secondary)
-                    ShareLink(item: "Hello from Ratbox!") {
+                    ShareLink(item: "Sourdough log 🐀\nFold at 10:30.") {
                         Label("Share sample text", systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity, minHeight: 36)
                     }
