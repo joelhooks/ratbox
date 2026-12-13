@@ -5,7 +5,7 @@
 The agent host must be able to reach the private service URL over HTTPS. Do not expose a bucket, copy a client’s private identity to another agent, or open the service to the public internet.
 
 1. Build once with `pnpm install --frozen-lockfile && pnpm verify:all`. Record `sha256sum apps/ratbox/dist/ratbox.mjs`. Transfer the bundle and [installer](infra/install.sh) to the new host over a trusted channel. Have the recipient verify the digest independently.
-2. Install under the recipient’s account. The Linux installer checks Node, refuses an unrelated executable, verifies the new file and switches the installed bundle atomically.
+2. Install under the recipient’s account on Linux or macOS. The installer checks Node, refuses an unrelated executable, verifies the new file and switches the installed bundle atomically. On macOS, use `shasum -a 256` to check a file manually.
 
    ```sh
    bash infra/install.sh ./ratbox.mjs "$EXPECTED_SHA256"

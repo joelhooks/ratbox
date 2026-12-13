@@ -19,10 +19,18 @@ try {
   const sum = createHash("sha256").update(readFileSync(binary)).digest("hex")
   const install = (sha) => run("bash", ["infra/install.sh", binary, sha])
   const link = join(home, ".local/bin/ratbox")
-  assert.throws(() => install("0".repeat(64)))
+  assert.throws(() => install("0".repeat(64)), /checksum mismatch/)
   assert.equal(existsSync(link), false)
   install(sum)
   install(sum)
+  const replacement = join(home, "unverified.mjs")
+  writeFileSync(
+    replacement,
+    'import { writeFileSync } from "node:fs"; writeFileSync(process.env.HOME + "/ran", "")',
+  )
+  assert.throws(() => run("bash", ["infra/install.sh", replacement, sum]), /checksum mismatch/)
+  assert.equal(existsSync(join(home, "ran")), false)
+  assert.deepEqual(readFileSync(link), readFileSync(binary))
   assert.ok(JSON.parse(run(link, [])).result.commands.find((entry) => entry.name === "mcp"))
   assert.throws(() => bootstrap(endpoint))
   mkdirSync(config, { recursive: true })

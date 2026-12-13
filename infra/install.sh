@@ -14,7 +14,10 @@ temp=$(mktemp -d "$dest/update.XXXXXXXX")
 trap 'rm -f "$temp/ratbox.mjs"; rmdir "$temp"' EXIT
 install -m 700 "$bundle" "$temp/ratbox.mjs"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
-printf '%s  %s\n' "$expected" "$temp/ratbox.mjs" | sha256sum --check --status
+# macOS ships a different sha256sum. Check the staged bytes with the same
+# runtime required by the client, before executing any of the new bundle.
+actual=$(node -p 'require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex")' "$temp/ratbox.mjs")
+[[ "$actual" == "$expected" ]] || { echo "Ratbox bundle checksum mismatch" >&2; exit 1; }
 "$temp/ratbox.mjs" --version
 mv "$temp/ratbox.mjs" "$dest/ratbox.mjs"
 test -L "$bin/ratbox" || ln -s "$dest/ratbox.mjs" "$bin/ratbox"
