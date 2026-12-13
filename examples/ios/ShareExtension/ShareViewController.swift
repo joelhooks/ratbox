@@ -50,6 +50,7 @@ final class ShareModel: ObservableObject {
     }
     @Published private(set) var phase = Phase.preparing(0, 0)
     @Published private(set) var enrollmentCopied = false
+    private(set) var skipped = 0
     private var staging: RatboxStaging?
     private var batch: RatboxBatch?
     private var task: Task<Void, Never>?
@@ -57,6 +58,9 @@ final class ShareModel: ObservableObject {
     private var items: [NSExtensionItem] = []
 
     var files: [RatboxFile] { batch?.files ?? [] }
+    var preview: RatboxFile? {
+        files.count == 1 ? files.first : files.first { $0.mediaType == "text/plain" }
+    }
     var links: [String] { batch?.links ?? [] }
     var copied: Bool { phase == .copied }
 
@@ -69,19 +73,21 @@ final class ShareModel: ObservableObject {
 
     func prepare(_ items: [NSExtensionItem]) {
         self.items = items
+        skipped = 0
         phase = .preparing(0, 0)
         task = Task {
             do {
                 let staging = try RatboxStaging()
-                let files = try await RatboxSelection.prepare(items, staging: staging) { i, total in
+                let selection = try await RatboxSelection.prepare(items, staging: staging) { i, total in
                     if !Task.isCancelled { self.phase = .preparing(i, total) }
                 }
                 try Task.checkCancellation()
                 self.staging = staging
-                self.batch = RatboxBatch(files: files)
+                self.batch = RatboxBatch(files: selection.files)
+                skipped = selection.skipped
                 phase = .ready
             } catch {
-                if !Task.isCancelled { phase = .failed(error as? RatboxIssue ?? .unsupported) }
+                if !Task.isCancelled { phase = .failed(error as? RatboxIssue ?? .storage) }
             }
         }
     }
@@ -112,6 +118,16 @@ final class ShareModel: ObservableObject {
                 if !Task.isCancelled { phase = .failed(error as? RatboxIssue ?? .unavailable) }
             }
         }
+    }
+
+    func previewPastedText(_ strings: [String]) {
+        guard phase == .failed(.unsupported), batch == nil else { return }
+        let pasted = strings.filter { !$0.isEmpty }.map { text in
+            let item = NSExtensionItem()
+            item.attributedContentText = NSAttributedString(string: text)
+            return item
+        }
+        if !pasted.isEmpty { prepare(pasted) }
     }
 
     func retry() {
@@ -174,6 +190,11 @@ private struct ShareCard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if typeSize.isAccessibilitySize { heading }
+                    if model.skipped > 0 {
+                        let warning = model.skipped == 1 ? "1 item unavailable." : "\(model.skipped) items unavailable."
+                        Label("\(warning) Only the files shown are included.", systemImage: "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(Palette.warn).fixedSize(horizontal: false, vertical: true)
+                    }
                     if model.copied {
                         Label("Paste into an agent chat with Ratbox access.", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(Palette.ok)
@@ -181,7 +202,7 @@ private struct ShareCard: View {
                             Text("Only the first \(model.links.count) of \(model.files.count) files were saved.")
                                 .foregroundStyle(Palette.warn)
                         }
-                    } else if model.phase == .ready, model.files.count == 1, let file = model.files.first {
+                    } else if model.phase == .ready, let file = model.preview {
                         FilePreview(file: file)
                     }
                     ForEach(Array(model.files.enumerated()), id: \.element.id) { i, file in
@@ -243,6 +264,11 @@ private struct ShareCard: View {
                     Text(bytes == total ? "Verifying…" : "Saving \(i + 1) of \(model.files.count)…")
                 }
             }
+        case .failed(.unsupported):
+            VStack(spacing: 8) {
+                PasteButton(payloadType: String.self, onPaste: model.previewPastedText)
+                Button("Retry", action: model.retry).frame(minHeight: 44)
+            }.frame(maxWidth: .infinity)
         case .failed(.authorization):
             VStack(spacing: 4) {
                 if !model.enrollmentCopied {
@@ -301,8 +327,12 @@ private struct FilePreview: View {
             }
         }
         .task(id: file.id) {
-            if file.mediaType == "text/plain", file.bytes <= 4096 {
-                excerpt = try? String(contentsOf: file.url, encoding: .utf8)
+            if file.mediaType == "text/plain" {
+                guard let handle = try? FileHandle(forReadingFrom: file.url) else { return }
+                defer { try? handle.close() }
+                if let bytes = try? handle.read(upToCount: 4096) {
+                    excerpt = String(decoding: bytes, as: UTF8.self)
+                }
                 return
             }
             guard let type = UTType(mimeType: file.mediaType),

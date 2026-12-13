@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 enum RatboxIssue: Error, Equatable, LocalizedError {
-    case configuration, identity, authorization, offline, unavailable, unsupported, tooLarge, integrity, conflict
+    case configuration, identity, authorization, offline, unavailable, unsupported, storage, tooLarge, integrity, conflict
 
     var errorDescription: String? {
         switch self {
@@ -17,7 +17,9 @@ enum RatboxIssue: Error, Equatable, LocalizedError {
             "This iPhone needs write access. Give the Ratbox operator your public identity, then retry."
         case .offline: "Can’t reach Ratbox. Check Tailscale and your connection, then retry."
         case .unavailable: "Ratbox couldn’t finish saving. Retry to resume."
-        case .unsupported: "Can’t read this selection. Share files from Files, or share a link or selected text."
+        case .unsupported:
+            "No readable content came through. In Notes, choose Send Copy or share selected text. You can also paste copied text here to preview it."
+        case .storage: "Couldn’t prepare a local copy. Check the available space on your iPhone and retry."
         case .tooLarge: "A file exceeds the 78.125 GiB Ratbox limit."
         case .integrity: "The receipt didn’t match the file. No link copied."
         case .conflict: "The upload changed. Close this sheet and share the original again."

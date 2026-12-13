@@ -158,9 +158,17 @@ final class RatboxShareTests: XCTestCase {
             return rule.evaluate(with: ["extensionItems": share])
         }
         XCTAssertTrue(offered([[[.url, .plainText]]]))
+        for type in [UTType.rtf, .rtfd, .flatRTFD, .utf8PlainText] {
+            XCTAssertTrue(offered([[[type]]]), type.identifier)
+        }
         XCTAssertTrue(offered([[[.pdf], [.png], [.fileURL]], [[.movie], [.data], [.plainText]]]))
         XCTAssertFalse(offered([]))
-        XCTAssertFalse(offered([[[.pdf], []]]))
+        let bodyOnly = ["attributedContentText": NSAttributedString(string: "Notes")]
+        XCTAssertTrue(rule.evaluate(with: ["extensionItems": [bodyOnly]]))
+        XCTAssertTrue(offered([[[.pdf], []]]))
+        XCTAssertTrue(offered([[[.plainText]], [[.folder]]]))
+        XCTAssertFalse(offered([[[.folder]]]))
+        XCTAssertFalse(offered([[[]]]))
     }
 
     func testCanonicalTailnetLinksAndAudienceForEveryEndpointForm() throws {
@@ -198,7 +206,7 @@ final class RatboxShareTests: XCTestCase {
         let selection = NSExtensionItem()
         selection.attachments = [NSItemProvider(item: sample as NSString, typeIdentifier: UTType.plainText.identifier)]
         let staging = try RatboxStaging()
-        let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }
+        let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }.files
         let file = try XCTUnwrap(files.first)
         XCTAssertEqual(file.bytes, 18)
         XCTAssertEqual(try Data(contentsOf: file.url), Data(sample.utf8))
@@ -215,7 +223,7 @@ final class RatboxShareTests: XCTestCase {
         let selection = NSExtensionItem()
         selection.attachments = [provider]
         let staging = try RatboxStaging()
-        let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }
+        let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }.files
         let file = try XCTUnwrap(files.first)
         XCTAssertEqual(file.name, "Text.txt")
         XCTAssertEqual(file.mediaType, "text/plain")
@@ -244,7 +252,7 @@ final class RatboxShareTests: XCTestCase {
             provider, NSItemProvider(object: binary as NSURL), NSItemProvider(object: page as NSURL),
             NSItemProvider(object: "a note 🐀" as NSString),
         ]
-        let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }
+        let files = try await RatboxSelection.prepare([selection], staging: staging) { _, _ in }.files
         try FileManager.default.removeItem(at: pdf)
         try FileManager.default.removeItem(at: binary)
         XCTAssertEqual(files.map(\.name), ["Print.pdf", "odd.unknown-binary", "Link.txt", "Text.txt"])
@@ -259,6 +267,214 @@ final class RatboxShareTests: XCTestCase {
             _ = try await RatboxSelection.prepare([rejected], staging: staging) { _, _ in }
             XCTFail("A directory is not a file")
         } catch { XCTAssertEqual(error as? RatboxIssue, .unsupported) }
+    }
+
+    func testNoteBodySurvivesBrokenRichFormatAndAwkwardTitles() async throws {
+        let body = "Sourdough log 🐀\n\n• 320 g water\nFold at 10:30.\n"
+        let staging = try RatboxStaging()
+        for richFirst in [false, true] {
+            for title in [
+                "Sourdough / Bread", "Title\nBody", ".", String(repeating: "a", count: 254),
+                String(repeating: "🐀", count: 270),
+            ] {
+                let note = NSItemProvider()
+                note.suggestedName = title
+                func registerRich() {
+                    note.registerFileRepresentation(
+                        forTypeIdentifier: UTType.rtfd.identifier, fileOptions: [], visibility: .all
+                    ) { reply in
+                        reply(nil, false, CocoaError(.fileReadUnknown))
+                        return nil
+                    }
+                }
+                if richFirst { registerRich() }
+                note.registerDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier, visibility: .all) {
+                    reply in
+                    reply(Data(body.utf8), nil)
+                    return nil
+                }
+                if !richFirst { registerRich() }
+                let item = NSExtensionItem()
+                item.attachments = [note]
+                item.attributedContentText = NSAttributedString(string: body)
+                let result = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+                XCTAssertEqual(result.files.count, 1)
+                XCTAssertEqual(result.skipped, 0)
+                let file = try XCTUnwrap(result.files.first)
+                XCTAssertEqual(file.mediaType, "text/plain")
+                XCTAssertEqual(try Data(contentsOf: file.url), Data(body.utf8))
+                XCTAssertFalse(file.name.hasSuffix(".txt.txt"))
+                XCTAssertFalse(file.name.contains("/"))
+                XCTAssertFalse(file.name.contains("\n"))
+                XCTAssertLessThanOrEqual(file.name.unicodeScalars.count, 255)
+            }
+        }
+    }
+
+    func testAttributedBodyAndReadableAttachmentsSurviveUnsupportedSiblingsInOrder() async throws {
+        let staging = try RatboxStaging()
+        let body = "Tasks\n☑ Draft\n☐ Publish"
+        let item = NSExtensionItem()
+        item.attributedContentText = NSAttributedString(
+            string: body, attributes: [.font: UIFont.boldSystemFont(ofSize: 18)])
+        let pdf = NSItemProvider()
+        let bytes = Data("%PDF-1.7\n%%EOF".utf8)
+        pdf.suggestedName = "Agenda / team.pdf"
+        pdf.registerDataRepresentation(forTypeIdentifier: UTType.pdf.identifier, visibility: .all) { reply in
+            reply(bytes, nil)
+            return nil
+        }
+        let unavailable = NSItemProvider()
+        unavailable.registerDataRepresentation(forTypeIdentifier: UTType.data.identifier, visibility: .all) { reply in
+            reply(nil, CocoaError(.fileReadNoPermission))
+            return nil
+        }
+        let next = NSExtensionItem()
+        next.attachments = [NSItemProvider(object: "another note" as NSString)]
+        for order in [[unavailable, pdf], [pdf, unavailable]] {
+            item.attachments = order
+            let result = try await RatboxSelection.prepare([item, next], staging: staging) { _, _ in }
+            XCTAssertEqual(result.skipped, 1)
+            XCTAssertEqual(result.files.map(\.mediaType), ["text/plain", "application/pdf", "text/plain"])
+            XCTAssertEqual(
+                try result.files.map { try Data(contentsOf: $0.url) },
+                [Data(body.utf8), bytes, Data("another note".utf8)])
+        }
+        item.attachments = [unavailable]
+        let fallback = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(fallback.files.count, 1)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(fallback.files.first).url), Data(body.utf8))
+    }
+
+    func testBodiesWithSeparateTextAttachmentsAndLongUnicodeNotes() async throws {
+        let staging = try RatboxStaging()
+        let body = String(repeating: "Groceries 🐀\n☑ Pears\n☐ Café\n", count: 300)
+        let item = NSExtensionItem()
+        item.attributedContentText = NSAttributedString(string: body)
+        let single = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(single.skipped, 0)
+        XCTAssertEqual(try single.files.map { try Data(contentsOf: $0.url) }, [Data(body.utf8)])
+
+        let attachment = "Shopping list 2"
+        item.attachments = [NSItemProvider(object: attachment as NSString)]
+        let both = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(try both.files.map { try Data(contentsOf: $0.url) }, [Data(body.utf8), Data(attachment.utf8)])
+        XCTAssertEqual(both.skipped, 0)
+
+        let encoded = try XCTUnwrap(body.data(using: .utf16))
+        item.attachments = [NSItemProvider(item: encoded as NSData, typeIdentifier: UTType.utf16PlainText.identifier)]
+        let duplicate = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(duplicate.skipped, 0)
+        XCTAssertEqual(try duplicate.files.map { try Data(contentsOf: $0.url) }, [Data(body.utf8)])
+    }
+
+    func testFormattedNotesBecomeTextButNamedDocumentsKeepOriginalBytes() async throws {
+        let staging = try RatboxStaging()
+        let note = NSAttributedString(
+            string: "A formatted note 🐀", attributes: [.font: UIFont.boldSystemFont(ofSize: 16)])
+        let rtf = try note.data(
+            from: NSRange(location: 0, length: note.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+        let item = NSExtensionItem()
+        let rich = NSItemProvider()
+        rich.registerDataRepresentation(forTypeIdentifier: UTType.rtf.identifier, visibility: .all) { reply in
+            reply(rtf, nil)
+            return nil
+        }
+        item.attachments = [rich]
+        let unnamed = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(unnamed.files.map(\.mediaType), ["text/plain"])
+        XCTAssertEqual(try unnamed.files.map { try Data(contentsOf: $0.url) }, [Data(note.string.utf8)])
+
+        rich.suggestedName = "Original.rtf"
+        let named = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(named.files.map(\.name), ["Original.rtf"])
+        XCTAssertEqual(try named.files.map { try Data(contentsOf: $0.url) }, [rtf])
+    }
+
+    func testLegacyRichNoteObjectsAndDataOnlyRTFD() async throws {
+        let staging = try RatboxStaging()
+        let note = NSAttributedString(string: "Legacy note 🐀", attributes: [.font: UIFont.boldSystemFont(ofSize: 16)])
+        let rtfd = try note.data(
+            from: NSRange(location: 0, length: note.length),
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtfd])
+        let providers = [
+            NSItemProvider(item: note, typeIdentifier: UTType.rtf.identifier),
+            NSItemProvider(item: note, typeIdentifier: UTType.rtfd.identifier),
+            NSItemProvider(item: rtfd as NSData, typeIdentifier: UTType.flatRTFD.identifier),
+        ]
+        let titled = NSItemProvider(item: note, typeIdentifier: UTType.rtf.identifier)
+        titled.suggestedName = "Agenda.rtf"
+        for provider in providers + [titled] {
+            let item = NSExtensionItem()
+            item.attachments = [provider]
+            let result = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+            XCTAssertEqual(
+                result.files.map(\.mediaType), ["text/plain"], provider.registeredTypeIdentifiers.description)
+            XCTAssertEqual(result.files.map(\.name), [provider === titled ? "Agenda.txt" : "Text.txt"])
+            XCTAssertEqual(try result.files.map { try Data(contentsOf: $0.url) }, [Data(note.string.utf8)])
+        }
+    }
+
+    func testFileOnlyTextAndImageObjectsProduceUsableFiles() async throws {
+        let staging = try RatboxStaging()
+        let source = staging.directory.appendingPathComponent("Outline.txt")
+        let bytes = Data("First line\r\nSecond line\r\n".utf8)
+        try bytes.write(to: source)
+        let file = NSItemProvider()
+        file.suggestedName = "Outline.txt"
+        file.registerFileRepresentation(
+            forTypeIdentifier: UTType.plainText.identifier, fileOptions: [], visibility: .all
+        ) { reply in
+            reply(source, false, nil)
+            return nil
+        }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { context in
+            UIColor.systemPink.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        let item = NSExtensionItem()
+        item.attachments = [file, NSItemProvider(item: image, typeIdentifier: UTType.image.identifier)]
+        let result = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        try FileManager.default.removeItem(at: source)
+        XCTAssertEqual(result.skipped, 0)
+        XCTAssertEqual(result.files.map(\.mediaType), ["text/plain", "image/png"])
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(result.files.first).url), bytes)
+        let photo = try Data(contentsOf: XCTUnwrap(result.files.last).url)
+        XCTAssertTrue(photo.starts(with: [137, 80, 78, 71]))
+        XCTAssertNotNil(UIImage(data: photo))
+    }
+
+    func testFallbackFromUnavailableFileToSecondFileAndCancellation() async throws {
+        let staging = try RatboxStaging()
+        let provider = NSItemProvider()
+        provider.registerFileRepresentation(
+            forTypeIdentifier: UTType.jpeg.identifier, fileOptions: [], visibility: .all
+        ) { reply in
+            reply(nil, false, CocoaError(.fileReadUnknown))
+            return nil
+        }
+        let bytes = Data([137, 80, 78, 71])
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { reply in
+            reply(bytes, nil)
+            return nil
+        }
+        let item = NSExtensionItem()
+        item.attachments = [provider]
+        let result = try await RatboxSelection.prepare([item], staging: staging) { _, _ in }
+        XCTAssertEqual(result.files.map(\.mediaType), ["image/png"])
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(result.files.first).url), bytes)
+        XCTAssertEqual(result.skipped, 0)
+
+        let attempt = Task {
+            try await RatboxSelection.prepare([item], staging: staging) { _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do {
+            _ = try await attempt.value
+            XCTFail("Cancellation must stop the selection")
+        } catch is CancellationError {}
     }
 
     func testBatchResumesWithoutReplayingAcceptedPartsOrOverwritingClipboardOnFailure() async throws {

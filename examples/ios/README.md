@@ -63,6 +63,8 @@ ratbox --config "$server" grant --actor "$actor" --public phone-public.json --ac
 ## Hand a file to an agent
 
 - Share one or more photos, videos, PDFs or other files. Sharing a Safari URL saves its text as `Link.txt`. To preserve the page as a PDF, open **Print** and share the PDF preview.
+- In Apple Notes, open **Share**, choose **Send Copy**, then **Save to Ratbox**. Check the text preview before saving. The card uses UTF-8 when Notes supplies a text copy. Formatting may be lost and an iCloud collaboration link only shares the URL. Use the Print preview to share a PDF when layout matters.
+- A note can include separate files. If an item is unavailable, the card lists what it can save and warns you before upload. If nothing readable comes through, share selected text or tap **Paste** to preview text you already copied. You still choose when to save.
 - Keep the card open during transfer. **Retry** reuses accepted parts and skips finished files in this session. Closing the sheet ends the transfer. Files already saved remain in the shared space.
 - The card checks each receipt against the file’s size, SHA-256 and metadata, then copies one URL per line in selection order. If a batch fails partway through, you can choose to copy just the completed links.
 
