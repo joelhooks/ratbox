@@ -170,7 +170,7 @@ const startIndexer = Effect.fn("Ratbox.indexer")(function* () {
   return wakeups
 })
 
-export const httpLayer = (config: Pick<ServerConfig, "port" | "endpoint" | "pdf" | "ocr">) =>
+export const httpLayer = (config: Pick<ServerConfig, "host" | "port" | "endpoint" | "pdf" | "ocr">) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const wakeups = yield* startIndexer()
@@ -195,7 +195,7 @@ export const httpLayer = (config: Pick<ServerConfig, "port" | "endpoint" | "pdf"
           try: () =>
             new Promise<void>((accept, reject) => {
               server.once("error", reject)
-              server.listen(config.port, "127.0.0.1", () => {
+              server.listen(config.port, config.host ?? "127.0.0.1", () => {
                 server.off("error", reject)
                 accept()
               })
