@@ -110,6 +110,17 @@ server="$config/server.json"
 
    Check the listener again after the change. `healthz` is unauthenticated liveness only. A signed `status` and a two-agent transfer verify readiness. For rollback, remove just this path with `sudo tailscale serve --https=443 --set-path=/ratbox/ off`. Never reset a shared listener.
 
+### Run the service in a container
+
+Each push to `main` publishes `ghcr.io/joelhooks/ratbox` for linux/amd64 and linux/arm64, tagged `edge` and `sha-<commit>`. The image runs `ratbox` as the `node` user (UID 1000). Pass the same arguments as on a host.
+
+```sh
+docker run --rm -v ratbox:/home/node/ratbox -p 127.0.0.1:18871:18871 \
+  ghcr.io/joelhooks/ratbox:edge --config /home/node/ratbox/server.json serve
+```
+
+Set `"host": "0.0.0.0"` in the server configuration so the published port can reach the process. The default is `127.0.0.1`. Keep the configuration at mode 0600 and owned by the `node` user. Run `init-store` with the same configuration before the first `serve`. Keep the database and the filesystem store on persistent volumes, and the private HTTPS proxy in front of the container. The image has no Poppler, Tesseract or Bubblewrap, so PDF and image files are searchable by metadata only.
+
 ### Upgrade and rollback
 
 - Take a verified snapshot first. Keep the old executable and unit. Install the new bundle on the service and clients, compare checksums and restart `ratbox.service`. A running MCP session uses its original process until relaunched.

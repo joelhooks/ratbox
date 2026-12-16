@@ -21,6 +21,7 @@ export const Grants = Schema.Array(AgentGrant).check(
 export type Grants = typeof Grants.Type
 export const ServerConfig = Schema.Struct({
   endpoint: origin(true),
+  host: Schema.optionalKey(Schema.NonEmptyString),
   port: Schema.Int.check(Schema.isBetween({ minimum: 1024, maximum: 65535 })),
   store: StoreConfig,
   database: Schema.NonEmptyString,
