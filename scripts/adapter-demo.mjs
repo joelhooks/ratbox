@@ -347,6 +347,14 @@ try {
       }
       const excess = await mode.call("execute", { ...program, endpoint: "https://other.invalid" }, true)
       assert.match(excess[0].text, /excess property/)
+      const [failure] = await mode.call(
+        "execute",
+        { code: "console.log('x'.repeat(50000)); return await tools.find({ limit: 101 });" },
+        true,
+      )
+      assert.equal(JSON.parse(failure.text).kind, "InvalidToolInput")
+      assert.equal(JSON.parse(failure.text).truncated, true)
+      assert.ok(Buffer.byteLength(failure.text) <= 32_768)
       assert.equal((await command(config, "revoke", "--actor", studio)).changed, true)
       for (const input of [program, inspectLink]) {
         const denied = await mode.call("execute", input, true)

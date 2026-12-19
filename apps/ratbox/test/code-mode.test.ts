@@ -51,6 +51,12 @@ it("projects only the two read-only Domain queries and their exact schemas", () 
   expect(queries[1].contract.input.fields).toEqual(Inspect.definition.input)
   expect(queries[0].contract.output).toBe(Find.definition.success)
   expect(queries[1].contract.output).toBe(Inspect.definition.success)
+  const projected = projection.toolkit.tools.execute
+  const mounted = toolkit.tools.execute
+  expect(mounted.parametersSchema).toBe(projected.parametersSchema)
+  expect(mounted.successSchema).toBe(projected.successSchema)
+  expect(mounted.failureSchema).toBe(projected.failureSchema)
+  expect(mounted.failureMode).toBe("return")
 })
 
 it.live("keeps search terms, locators, guest source, output and logs out of span attributes", () => {

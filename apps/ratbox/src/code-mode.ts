@@ -41,7 +41,9 @@ export const queries = [
   ),
 ] as const
 
-export const limits = { maxCodeBytes: 16_384, maxOutputBytes: 32_768, maxToolCalls: 8 }
+// Rat Stack adds the ExecuteError tag and retry metadata after bounding the sandbox run.
+// Reserve space so the encoded tool payload stays within 32 KiB on failures too.
+export const limits = { maxCodeBytes: 16_384, maxOutputBytes: 32_768 - 512, maxToolCalls: 8 }
 export const projection = toCodeMode(queries, {
   ...limits,
   declarations: "signatures",
