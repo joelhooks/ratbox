@@ -16,6 +16,19 @@ const run = (program, args) =>
 const bootstrap = (url) => run("node", ["infra/bootstrap.mjs", url, storage, "18871", home])
 const read = (path) => JSON.parse(readFileSync(path, "utf8"))
 try {
+  const pin = read("apps/ratbox/package.json").dependencies["@rat-stack/capability"]
+  assert.ok(pin.startsWith("file:"))
+  const archive = resolve("apps/ratbox", pin.slice(5))
+  const digest = createHash("sha256").update(readFileSync(archive)).digest("hex")
+  assert.ok(
+    readFileSync("vendor/rat-stack/UPSTREAM.md", "utf8").includes(digest),
+    "Undocumented Rat Stack archive",
+  )
+  if (process.env.RAT_STACK_DIR) {
+    execFileSync("bash", ["vendor/rat-stack/pack.sh", process.env.RAT_STACK_DIR, "--check"], {
+      stdio: "inherit",
+    })
+  }
   const sum = createHash("sha256").update(readFileSync(binary)).digest("hex")
   const install = (sha) => run("bash", ["infra/install.sh", binary, sha])
   const link = join(home, ".local/bin/ratbox")

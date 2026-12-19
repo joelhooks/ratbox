@@ -1,6 +1,6 @@
 {
   "name": "@ratbox/cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "bin": {
     "ratbox": "dist/ratbox.mjs"
@@ -16,6 +16,7 @@
     "@aws-sdk/client-s3": "3.1160.0",
     "@effect/platform-node": "4.2.0",
     "@rat-king/mailbox-client": "github:joelhooks/rat-king#4504f5443c820c7af94ecff629b147deff84c870&path:/packages/mailbox-client/bundle",
+    "@rat-stack/capability": "file:../../vendor/rat-stack/capability-214f8350.tgz",
     "@ratbox/domain": "workspace:*",
     "alchemy": "2.0.0-beta.87",
     "effect": "4.2.0"

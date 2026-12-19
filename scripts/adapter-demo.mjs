@@ -1,4 +1,4 @@
-import { connect } from "./mcp-client.mjs"
+import { connect, connectCodeMode } from "./mcp-client.mjs"
 import { fixturePdf } from "./pdf-fixture.mjs"
 import { storageProxy, transferProxy } from "./transfer-proxy.mjs"
 import assert from "node:assert/strict"
@@ -304,7 +304,68 @@ try {
       "PermissionDenied",
     )
     assert.equal((await client("studio", "inspect", "--ref", first.ref)).sha256, first.sha256)
-    assert.equal((await command(config, "revoke", "--actor", studio)).changed, true)
+    const mode = await connectCodeMode(bin, by("studio"))
+    try {
+      assert.ok(
+        mode.tools.every((tool) => tool.annotations.readOnlyHint && !tool.annotations.destructiveHint),
+      )
+      const catalog = await mode.call("search", { query: "" })
+      assert.deepEqual(catalog.matches.map((entry) => entry.name).sort(), ["find", "inspect"])
+      const program = {
+        code: `const {hits} = await tools.find({query: input, limit: 1});
+          console.log("caller only", hits[0].ref);
+          return await tools.inspect({ref: hits[0].ref});`,
+        input: "tenting angle",
+      }
+      const inspectLink = { code: "return await tools.inspect({ref: input});", input: first.link }
+      const [run, byLink, byRef] = await Promise.all([
+        mode.call("execute", program),
+        mode.call("execute", inspectLink),
+        mode.call("execute", { ...inspectLink, input: first.ref }),
+      ])
+      assert.deepEqual(run.toolCalls, ["find", "inspect"])
+      assert.equal(run.truncated, false)
+      assert.equal(run.result.sha256, first.sha256)
+      assert.deepEqual(run.logs, ["log: caller only " + first.ref])
+      assert.deepEqual(byLink.result, run.result)
+      assert.deepEqual(byRef.result, run.result)
+      assert.deepEqual(byLink.logs, [])
+      assert.deepEqual(byRef.toolCalls, ["inspect"])
+      const foreign = await mode.call(
+        "execute",
+        { ...inspectLink, input: "https://other.invalid/v1/files/" + first.ref },
+        true,
+      )
+      assert.equal(JSON.parse(foreign[0].text).tag, "NotFound")
+      for (const name of ["Ratbox_Get", "Ratbox_Put"]) {
+        const rejected = await mode.call(
+          "execute",
+          { code: "return await tools[input]({});", input: name },
+          true,
+        )
+        assert.equal(JSON.parse(rejected[0].text).kind, "UnknownTool")
+      }
+      const excess = await mode.call("execute", { ...program, endpoint: "https://other.invalid" }, true)
+      assert.match(excess[0].text, /excess property/)
+      const [failure] = await mode.call(
+        "execute",
+        { code: "console.log('x'.repeat(50000)); return await tools.find({ limit: 101 });" },
+        true,
+      )
+      assert.equal(JSON.parse(failure.text).kind, "InvalidToolInput")
+      assert.equal(JSON.parse(failure.text).truncated, true)
+      assert.ok(Buffer.byteLength(failure.text) <= 32_768)
+      assert.equal((await command(config, "revoke", "--actor", studio)).changed, true)
+      for (const input of [program, inspectLink]) {
+        const denied = await mode.call("execute", input, true)
+        assert.equal(JSON.parse(denied[0].text).tag, "Unauthorized")
+      }
+      console.log("Verified read-only code mode, a pinned lookup by link, and revocation in one session")
+    } finally {
+      await mode.close()
+      assert.equal(mode.stderr().includes("caller only"), false)
+      assert.equal(mode.stderr().includes(first.ref), false)
+    }
     await fails(client("studio", "get", "--ref", first.ref, "--to", "revoked.md"), "Unauthorized")
     await fails(client("outside", "inspect", "--ref", first.ref), "Unauthorized")
     await fails(client("outside", "find", "--limit", "1"), "Unauthorized")

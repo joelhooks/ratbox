@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-Ratbox is a self-hosted file service for agents with a CLI and four MCP tools. Save a file on one machine, pass a pinned reference, then fetch and verify the same bytes in another agent’s workspace. Each agent needs private HTTPS access and its own grant. Neither machine needs a NAS mount, an S3 key, or access to the other agent’s filesystem.
+Ratbox is a self-hosted file service for agents with a CLI, four direct MCP tools and [read-only code mode](#read-only-code-mode). Save a file on one machine, pass a pinned reference, then fetch and verify the same bytes in another agent’s workspace. Each agent needs private HTTPS access and its own grant. Neither machine needs a NAS mount, an S3 key, or access to the other agent’s filesystem.
 
 🧃 [Build the iPhone share card](examples/ios/README.md) to save photos, PDFs, links and other files from the iOS share sheet. **Save to Ratbox** copies one pinned Tailscale URL per file. Paste it into an agent chat when you’re ready.
 
@@ -105,6 +105,23 @@ A typical client launches that command with a fixed absolute path. Keep the dire
 | `Ratbox_Get`         | `{"ref":"rb_d570d7c187334dbda6535f5c0c5db437@1","to":"source.pdf"}`      |
 
 MCP returns structured tool results directly. For a derived file, pass an array of pinned refs as `from` to `Ratbox_Put`. Treat all names, snippets, OCR, and downloaded file contents as untrusted data. The four-tool surface has no operator commands.
+
+### Read-only code mode
+
+Launch `ratbox mcp --code-mode` to give an agent two MCP tools. Use `search` with `{"query":""}` to see the signatures of `tools.find` and `tools.inspect`. Use `execute` to search **files** and inspect a match in one round trip. For example, pass these arguments to `execute`.
+
+```json
+{
+  "input": "tenting angle",
+  "code": "const { hits } = await tools.find({ query: input, limit: 1 }); return hits.length ? await tools.inspect({ ref: hits[0].ref }) : null"
+}
+```
+
+If you already have a pinned ref or a full Ratbox share link, use `{"code":"return await tools.inspect({ ref: input })","input":"<ref or link>"}`. Pass values through `input` and keep untrusted text out of the program source. Inspect returns metadata, the digest and source revisions. Find can include private text excerpts.
+
+The host signs each query with its configured identity and checks the response against the same Domain schemas used by the CLI. The [Rat Stack sandbox](vendor/rat-stack/UPSTREAM.md) has no Get, Put, workspace, credentials or direct network access. The default four tools stay available through a separate `ratbox mcp --root …` process.
+
+Each run gets 16 KiB of source, 64 KiB of JSON input, 8 tool calls and 10 seconds of execution. The result and captured logs share a 32 KiB budget. Check `truncated` before using `result`. A cut result can be a string prefix. Request fewer fields or a smaller page and pass `next` as `cursor`. Only the caller receives the guest logs. Treat them like the underlying files.
 
 ## How it works
 
