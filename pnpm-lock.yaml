@@ -46,6 +46,9 @@ importers:
       '@rat-king/mailbox-client':
         specifier: github:joelhooks/rat-king#4504f5443c820c7af94ecff629b147deff84c870&path:/packages/mailbox-client/bundle
         version: https://codeload.github.com/joelhooks/rat-king/tar.gz/4504f5443c820c7af94ecff629b147deff84c870#path:/packages/mailbox-client/bundle
+      '@rat-stack/capability':
+        specifier: file:../../vendor/rat-stack/capability-214f8350.tgz
+        version: file:vendor/rat-stack/capability-214f8350.tgz
       '@ratbox/domain':
         specifier: workspace:*
         version: link:../../packages/domain
@@ -677,6 +680,10 @@ packages:
     resolution: {gitHosted: true, integrity: sha512-IQofOnYo8ES66+PERqqjh/X89TqNmx0pr8iKH2Pqe6fr7mPquSG8dswhzRTK/024b0NgkZf0VnH7yW0i9fJLdQ==, path: /packages/mailbox-client/bundle, tarball: https://codeload.github.com/joelhooks/rat-king/tar.gz/4504f5443c820c7af94ecff629b147deff84c870}
     version: 0.1.0
 
+  '@rat-stack/capability@file:vendor/rat-stack/capability-214f8350.tgz':
+    resolution: {integrity: sha512-nniVyx3sIAT5bZZWj1+yumyAXMP5ile1IMoZpXYGd5GI7eQv8LN+ly/NnJ46+Q+25fHAyHVnJrdNzMts0N3PcA==, tarball: file:vendor/rat-stack/capability-214f8350.tgz}
+    version: 0.1.0
+
   '@redis/bloom@6.4.0':
     resolution: {integrity: sha512-haBv1OKeJoKxoAxwKEHPDKdoZaLIuWAKNr4VFRF2C3Rjjn7Ese5fijEW6295rMBIyddZfuIOcvH1aZ/yKzy8vQ==}
     engines: {node: '>= 20.0.0'}
@@ -937,6 +944,11 @@ packages:
     resolution: {integrity: sha512-4zXqqxCPZFUQ5ByaqaCrMCiaKo2aJ7df05sVEy+hdWMtDzNXIkPoy8S0ZpgYZSrBAii/3YtLAAkfq92lNeEd0g==}
     engines: {node: '>=18.0.0'}
 
+  '@sveltejs/acorn-typescript@1.0.13':
+    resolution: {integrity: sha512-wgKggnhZVL9Bfx1OaKKTrYY9BFRk6C8UAkQNUcIv1+llzYrIqy+RZm5HPKzn0NpEBvTVhTqB4kQyllZywsRBRQ==}
+    peerDependencies:
+      acorn: ^8.9.0
+
   '@turbo/darwin-64@2.11.13':
     resolution: {integrity: sha512-5IT29i4j55E5O66+la7L8Y46ut7dFaNZqrgUIYYNtcpMt9Ql7aYnSQb/6tZ+prE2AfX1RBCAtRJE41txS2rG3w==}
     cpu: [x64]
@@ -1116,6 +1128,16 @@ packages:
   '@vitest/spy@5.1.2':
     resolution: {integrity: sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA==}
 
+  '@xstate/effect@1.0.0-beta.5':
+    resolution: {integrity: sha512-HyJ/Jn37jKpR230hjgDOj6+GFtd3rOWm0DfctcPaSPukXYJCz+8ohFEnEVJLkJpr8/itWL0Suyvuhuqd46fZMg==}
+    peerDependencies:
+      '@oxlint/plugins': ^1.76.0
+      effect: 4.2.0
+      xstate: 6.0.0-beta.12
+    peerDependenciesMeta:
+      '@oxlint/plugins':
+        optional: true
+
   '@yielded/effect-tsrs-darwin-arm64@0.2.3':
     resolution: {integrity: sha512-wfzYR0qEXUm6zJA0+hEwQGkYphhPahuzD3yrJ1s/SGV/b8b5Zv7ZzV6xHUolDI5AcuqNE9Kxji8VI0knebfhGA==}
     cpu: [arm64]
@@ -1162,6 +1184,11 @@ packages:
     deprecated: |-
       Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
           (effect-tsgo tsrs).
+    hasBin: true
+
+  acorn@8.19.0:
+    resolution: {integrity: sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw==}
+    engines: {node: '>=0.4.0'}
     hasBin: true
 
   alchemy@2.0.0-beta.87:
@@ -2036,6 +2063,16 @@ snapshots:
       effect: 4.2.0
       xstate: 6.0.0-beta.12
 
+  '@rat-stack/capability@file:vendor/rat-stack/capability-214f8350.tgz':
+    dependencies:
+      '@sveltejs/acorn-typescript': 1.0.13(acorn@8.19.0)
+      '@xstate/effect': 1.0.0-beta.5(effect@4.2.0)(xstate@6.0.0-beta.12)
+      acorn: 8.19.0
+      effect: 4.2.0
+      xstate: 6.0.0-beta.12
+    transitivePeerDependencies:
+      - '@oxlint/plugins'
+
   '@redis/bloom@6.4.0(@redis/client@6.4.0)':
     dependencies:
       '@redis/client': 6.4.0
@@ -2184,6 +2221,10 @@ snapshots:
     dependencies:
       tslib: 2.9.1
 
+  '@sveltejs/acorn-typescript@1.0.13(acorn@8.19.0)':
+    dependencies:
+      acorn: 8.19.0
+
   '@turbo/darwin-64@2.11.13':
     optional: true
 
@@ -2290,6 +2331,11 @@ snapshots:
 
   '@vitest/spy@5.1.2': {}
 
+  '@xstate/effect@1.0.0-beta.5(effect@4.2.0)(xstate@6.0.0-beta.12)':
+    dependencies:
+      effect: 4.2.0
+      xstate: 6.0.0-beta.12
+
   '@yielded/effect-tsrs-darwin-arm64@0.2.3':
     optional: true
 
@@ -2312,6 +2358,8 @@ snapshots:
       '@yielded/effect-tsrs-linux-arm64': 0.2.3
       '@yielded/effect-tsrs-linux-x64': 0.2.3
       '@yielded/effect-tsrs-win32-x64': 0.2.3
+
+  acorn@8.19.0: {}
 
   alchemy@2.0.0-beta.87(@effect/platform-node@4.2.0(effect@4.2.0)(redis@6.4.0))(effect@4.2.0)(vite@8.4.2(@types/node@24.19.4)(esbuild@0.28.2)(yaml@2.9.1))(ws@8.23.2):
     dependencies:

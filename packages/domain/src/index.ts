@@ -1,7 +1,7 @@
 import * as Domain from "@alchemy.run/domain"
 import { Context, Effect, Layer } from "effect"
 import { DriveFile, Published, Upload } from "./aggregates.ts"
-import { Inspection, Locator, Results, Search } from "./values.ts"
+import { Inspection, InspectInput, Results, Search } from "./values.ts"
 
 export * from "./aggregates.ts"
 export * from "./values.ts"
@@ -38,7 +38,7 @@ export class Find extends Domain.Query(
 export class Inspect extends Domain.Query(
   "Inspect",
   {
-    input: { ref: Locator },
+    input: InspectInput.fields,
     success: Inspection,
     rejects: [NotFound, IndexUnavailable],
   },

@@ -125,8 +125,20 @@ const program = Effect.gen(function* () {
   )
   const mcp = Command.make(
     "mcp",
-    { root: Flag.String("root").pipe(Flag.withDefault(process.cwd())) },
+    {
+      root: Flag.String("root").pipe(Flag.withDefault(process.cwd())),
+      codeMode: Flag.Boolean("code-mode").pipe(
+        Flag.withDefault(false),
+        Flag.withDescription(
+          "Expose only search and execute for read-only Find and Inspect. Ignores --root.",
+        ),
+      ),
+    },
     Effect.fn("Cli.mcp")(function* (input) {
+      if (input.codeMode) {
+        const { codeModeLayer } = yield* Effect.promise(() => import("./code-mode.ts"))
+        return yield* Layer.launch(codeModeLayer.pipe(Layer.provide(client())))
+      }
       const root = yield* attempt(() => {
         let path: string
         try {
@@ -140,7 +152,9 @@ const program = Effect.gen(function* () {
       return yield* Layer.launch(mcpLayer.pipe(Layer.provide(client(root))))
     }),
   ).pipe(
-    Command.withDescription("Serve four agent tools on stdio, confined to --root for local file operations."),
+    Command.withDescription(
+      "Serve four tools on stdio with transfers under --root, or use --code-mode for read-only queries.",
+    ),
   )
   const start = Command.make("serve", {}, () => server.pipe(Effect.flatMap(serve))).pipe(
     Command.withDescription("Serve Ratbox on loopback using a private server configuration."),

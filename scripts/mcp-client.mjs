@@ -4,7 +4,15 @@ import { once } from "node:events"
 import assert from "node:assert/strict"
 
 export async function connect(bin, config, root) {
-  const server = spawn(bin, ["--config", config, "mcp", "--root", root], { stdio: ["pipe", "pipe", "pipe"] })
+  return connectStdio(bin, config, ["--root", root], "Ratbox_", ["Find_ask", "Get", "Inspect_ask", "Put"])
+}
+
+export async function connectCodeMode(bin, config) {
+  return connectStdio(bin, config, ["--code-mode"], "", ["execute", "search"])
+}
+
+async function connectStdio(bin, config, args, prefix, names) {
+  const server = spawn(bin, ["--config", config, "mcp", ...args], { stdio: ["pipe", "pipe", "pipe"] })
   const ended = once(server, "exit")
   let stderr = ""
   server.stderr.setEncoding("utf8")
@@ -55,18 +63,16 @@ export async function connect(bin, config, root) {
     assert.equal(hello.protocolVersion, "2025-11-25")
     send({ method: "notifications/initialized" })
     const { tools } = await request("tools/list", {})
-    assert.deepEqual(tools.map((t) => t.name).sort(), [
-      "Ratbox_Find_ask",
-      "Ratbox_Get",
-      "Ratbox_Inspect_ask",
-      "Ratbox_Put",
-    ])
+    assert.deepEqual(
+      tools.map((t) => t.name).sort(),
+      names.map((name) => prefix + name),
+    )
     const call = async (name, input, expectError = false) => {
-      const reply = await request("tools/call", { name: "Ratbox_" + name, arguments: input })
-      assert.equal(Boolean(reply.isError), expectError, JSON.stringify(reply).slice(0, 350))
+      const reply = await request("tools/call", { name: prefix + name, arguments: input })
+      assert.equal(Boolean(reply.isError), expectError, "Unexpected MCP outcome from " + name)
       return reply.structuredContent ?? reply.content
     }
-    return { call, close }
+    return { call, close, tools, stderr: () => stderr }
   } catch (error) {
     await close()
     throw error

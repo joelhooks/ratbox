@@ -13,6 +13,7 @@ export const Locator = Schema.String.check(
       "Use a pinned ref or a Ratbox link",
   ),
 )
+export const InspectInput = Schema.Struct({ ref: Locator })
 export function pinnedRef(endpoint: string | undefined, value: string) {
   if (isPinned(value)) return value
   if (!endpoint) return undefined

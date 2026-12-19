@@ -37,6 +37,10 @@ The agent host must be able to reach the private service URL over HTTPS. Do not 
 
 For MCP, configure the installed binary as the stdio command, with arguments `["mcp","--root","/absolute/agent-workspace"]`. For multiple agents on one OS account, set a distinct `RATBOX_CONFIG` per process. The project workspace `handoffs/` is gitignored. Keep client configuration and deployment files out of it.
 
+For [read-only code mode](README.md#read-only-code-mode), register a stdio server named `ratbox_code` with arguments `["mcp","--code-mode"]`. The host needs Node 24.18+ with permission to launch a child process. The host ignores `--root` in this mode. Each server runs at most two sandbox children at once. Programs run in separate Node processes with an empty inherited environment, Node permissions and module loading disabled for guests. Do not expose the stdio process as a shared public evaluator.
+
+Run `search` with an empty query and confirm only `find` and `inspect` appear. Use the README example to verify signed reads. A working tool catalog alone proves no grant. If an agent should have query access only, give it a reader identity and enable only this server. Anyone who can also run the CLI or use the direct server retains the capabilities of that grant. To roll back, remove the code-mode entry. No database change or service restart is needed.
+
 ## Storage and trust boundaries
 
 Choose [a storage adapter](STORAGE.md) for the original bytes. All deployments keep the SQLite ledger and search index on persistent local storage. The following table describes the reference SeaweedFS installation. A filesystem or hosted bucket installation can skip the NAS and storage gateway steps.
