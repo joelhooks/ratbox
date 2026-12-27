@@ -128,7 +128,8 @@ Set `"host": "0.0.0.0"` in the server configuration so the published port can re
 ### Upgrade and rollback
 
 - Take a verified snapshot first. Keep the old executable and unit. Install the new bundle on the service and clients, compare checksums and restart `ratbox.service`. A running MCP session uses its original process until relaunched.
-- Schema version 3 binds the ledger to the configured storage target and stores multipart provider handles separately from new domain events. Versions 1 and 2 upgrade on open. Keep the original settings and storage reachable for the first start. Untagged settings select SeaweedFS. Version 2 added extraction retry state. The earlier executable rejects a version 3 ledger. Keep a pre-upgrade copy and account for all later writes before rollback.
+- Schema version 4 adds purge tombstones. Writable opens upgrade versions 1, 2 and 3 automatically. Older executables reject version 4. Do not lower the schema number: an old writer would accept a retired request ID. After a purge, use a version 4 compatible build for recovery. Restoring a pre-upgrade snapshot can bring the revision back.
+- Schema version 3 binds the ledger to the configured storage target and stores multipart provider handles separately from new domain events. Keep the original settings and storage reachable for the first start. Untagged settings select SeaweedFS. Version 2 added extraction retry state. The earlier executable rejects a version 3 ledger. Keep a pre-upgrade copy and account for all later writes before rollback.
 - The NAS data directory must survive container replacement. Stop only the two Ratbox containers and allow up to 90 seconds for SeaweedFS. Preserve `data/`, `settings/`, `run/` and `tls/` and their owners. Retain the old container image for rollback. Never run two stores against the same data directory. The initial volume plan is 64 volumes of 8 GiB, about 512 GiB nominal capacity before overhead. Monitor capacity independently of NAS free space.
 
 ## Check and recover
@@ -141,7 +142,7 @@ ratbox --config "$server" audit
 ratbox --config "$server" audit --verify
 ```
 
-The first command compares the ledger with a streamed inventory of originals and counts unfinished multipart sessions. The second reads all committed objects and checks byte counts and SHA-256 digests. A completed report can contain nonzero findings. Inspect `missing`, `unpublished`, `unknown`, `multipart`, `pending` and `failed`. Missing refs and unmatched keys are limited to 20 examples each. For a stable inventory, run when transfers are quiet. Neither operation removes data.
+The first command compares the ledger with a streamed inventory of originals and counts unfinished multipart sessions. The second reads all committed objects and checks byte counts and SHA-256 digests. A completed report can contain nonzero findings. Inspect `missing`, `unpublished`, `unknown`, `multipart`, `pending`, `failed` and `unfinishedPurges`. The `purged` count excludes unfinished work. Missing refs and unmatched keys are limited to 20 examples each. For a stable inventory, run when transfers are quiet. Neither operation removes data.
 
 - A disconnected writer can retry with the original request ID. A completed object without an acknowledgement is verified and finalized, or the existing receipt is returned. An abandoned upload or stale writer can leave an unpublished object. Review the reservation and any protected snapshots before considering any removal.
 - If the application is healthy and storage is down, `inspect` and previously indexed results remain available. Restore storage connectivity, check the pinned certificate, and retry. A transient outage during extraction leaves metadata and schedules another attempt. Permanent parser failures are marked `failed`. Correct the parser setup before replaying the index.
@@ -158,6 +159,36 @@ ratbox status
 ```
 
 The queue drains in the service. Check both the pending and failed counts. Reindexing requires storage for text extraction. A query with zero hits and a nonzero pending count may be incomplete.
+
+### Purge one revision
+
+This permanently removes a single published revision from the active store, ledger and search index. Use the service account and a private server configuration. There is no agent, HTTP or MCP delete operation. Confirm the pinned ref before stopping the service. A link, a file ID without a revision and multiple refs are refused.
+
+Keep the database and storage target unchanged. Allow space for SQLite to rebuild the index and vacuum the database. Close other ledger readers, including backup jobs. For a container deployment, stop the service container and run the command with the same volumes and user.
+
+```sh
+systemctl --user stop ratbox.service
+ratbox --config "$server" purge "$ref" --reason mistake
+ratbox --config "$server" audit --verify
+```
+
+Omit `--reason` or use `mistake`, `request` or `policy`. The tombstone records the ref, time, OS account, reason, completion state and opaque upload ticket. The ticket prevents reuse of the original actor/request pair. It is not the content digest. No filename, SHA-256 or free-text note is retained for that revision.
+
+Check for `purged` or `already-purged` and the expected audit count. Require zero `unfinishedPurges`, no new missing or unknown objects and `verified` equal to `recorded`. Then start the service and check with an enrolled client.
+
+```sh
+systemctl --user start ratbox.service
+ratbox status
+ratbox inspect --ref "$ref"   # Purged
+ratbox get --ref "$ref" --to ./unused-path   # Purged
+ratbox find --query "$ref"   # no hits
+```
+
+If interrupted, **rerun the same command**. Do not edit SQLite or its sidecars. An exclusive database lock prevents a purge from racing a download or an extraction. `LedgerBusy` means the command could not start: the ledger copy may still exist. Stop the service and close readers. Once the tombstone commits, the revision is unreadable even if storage is down. Ratbox vacuums the ledger and truncates the write-ahead log, removes the original and its multipart sessions, checks absence, then marks the purge complete. `PurgeIncomplete` means to check disk space, storage availability and permissions before retrying. Until success, assume copies remain. A snapshot refuses pending purges.
+
+- **SeaweedFS.** The reference bucket-scoped Read, Write and List policy and gateway allow purge. No administrator key is needed. Object deletion removes access immediately. Volume space is reclaimed later by compaction. On the storage host use `volume.list` in `weed shell` to compare deleted-byte counts before and after vacuum and check volume server compaction logs. This is not proof of physical media erasure.
+- **S3.** Alongside normal access, allow `s3:GetBucketVersioning`, `s3:ListBucketMultipartUploads`, `s3:AbortMultipartUpload` and `s3:DeleteObject` on the appropriate bucket and original keys. A separate operator configuration can supply these permissions for the same target. Never grant them to agents. Do not change bucket versioning during purge. With versioning enabled or suspended, Ratbox refuses to create a delete marker. Have the storage operator remove all versions and markers of the exact key (`originals/` plus the tombstone's `ticket`), then retry with `s3:ListBucketVersions` to verify absence. A custom endpoint must support the versioning check. R2 has no S3 versioning API.
+- **Other copies.** Older Ratbox snapshots, file-level backups of the database folder, volume snapshots under the object store and files clients already fetched are outside this command. Other revisions and derivatives may contain independent copies. Replace backups with a verified post-purge snapshot. Restrict and retire affected copies under your retention rules. If you must restore an older copy, restore in isolation and reapply each purge before allowing readers.
 
 ### Make a snapshot
 

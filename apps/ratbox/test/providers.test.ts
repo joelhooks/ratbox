@@ -145,6 +145,112 @@ for (const [label, settings, host, region, prefix] of [
     }),
   )
 }
+it.effect("names the missing delete permission", () =>
+  Effect.gen(function* () {
+    const layer = s3Layer(network({ ...examples.s3, ...auth }), {
+      handle: async (request: Signed) =>
+        request.method === "DELETE"
+          ? response("<Error><Code>AccessDenied</Code></Error>", 403)
+          : response("<VersioningConfiguration/>"),
+    })
+    const error = yield* ObjectStore.use((store) => store.remove(key)).pipe(
+      Effect.flip,
+      Effect.provide(layer),
+    )
+    expect(error.detail).toContain("s3:DeleteObject")
+  }),
+)
+
+it.effect("refuses enabled and suspended versioning before deleting any object", () =>
+  Effect.gen(function* () {
+    for (const status of ["Enabled", "Suspended"]) {
+      const calls: string[] = []
+      const layer = s3Layer(network({ ...examples.s3, ...auth }), {
+        handle: async (request: Signed) => {
+          calls.push(request.method)
+          if ("versions" in request.query) {
+            expect(request.query.prefix).toBe("originals/" + key)
+            return response(
+              "<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>originals/" +
+                key +
+                "</Key></Version></ListVersionsResult>",
+            )
+          }
+          expect(request.query).toHaveProperty("versioning")
+          return response(
+            "<VersioningConfiguration><Status>" + status + "</Status></VersioningConfiguration>",
+          )
+        },
+      })
+      const error = yield* ObjectStore.use((store) => store.remove(key)).pipe(
+        Effect.flip,
+        Effect.provide(layer),
+      )
+      expect(error.detail).toContain("versioning")
+      expect(calls).toEqual(["GET", "GET"])
+    }
+  }),
+)
+
+it.effect(
+  "accepts an empty version history after operator removal and skips the unsupported R2 version API",
+  () =>
+    Effect.gen(function* () {
+      for (const settings of [examples.s3, examples.r2]) {
+        const calls: string[] = []
+        const layer = s3Layer(network({ ...settings, ...auth }), {
+          handle: async (request: Signed) => {
+            calls.push(request.method)
+            if ("versioning" in request.query)
+              return response("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>")
+            if ("versions" in request.query)
+              return response("<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>")
+            if (request.method === "HEAD") return response("", 404)
+            if (request.method === "DELETE") return response("", 204)
+            return response("<ListMultipartUploadsResult/>")
+          },
+        })
+        yield* ObjectStore.use((store) => store.remove(key)).pipe(Effect.provide(layer))
+        expect(calls).toEqual(
+          settings.adapter === "s3" ? ["GET", "GET", "GET", "HEAD", "GET"] : ["DELETE", "GET", "HEAD", "GET"],
+        )
+      }
+    }),
+)
+
+it.effect("checks for version markers and aborts only multipart sessions belonging to the removed key", () =>
+  Effect.gen(function* () {
+    for (const marker of [true, false]) {
+      const deleted: string[] = []
+      const layer = s3Layer(network({ ...examples.s3, ...auth }), {
+        handle: async (request: Signed) => {
+          if ("versioning" in request.query) return response("<VersioningConfiguration/>")
+          if (request.method === "DELETE") {
+            expect(request.path).toBe("/originals/" + key)
+            deleted.push(request.query.uploadId ?? "object")
+            return response("", 204, marker ? { "x-amz-delete-marker": "true" } : {})
+          }
+          if (request.method === "HEAD") return response("", 404)
+          const upload = (id: string, ticket: string) =>
+            "<Upload><Key>originals/" + ticket + "</Key><UploadId>" + id + "</UploadId></Upload>"
+          return response(
+            "<ListMultipartUploadsResult>" +
+              upload("other", "a".repeat(64)) +
+              (deleted.includes("one") ? "" : upload("one", key)) +
+              "</ListMultipartUploadsResult>",
+          )
+        },
+      })
+      const result = yield* ObjectStore.use((store) => store.remove(key)).pipe(
+        Effect.result,
+        Effect.provide(layer),
+      )
+      expect(result._tag).toBe(marker ? "Failure" : "Success")
+      expect(deleted).toEqual(marker ? ["object"] : ["object", "one"])
+    }
+  }),
+)
+
 it.effect("does not provision missing cloud or generic buckets", () =>
   Effect.gen(function* () {
     for (const config of [examples.s3, examples.r2, examples["s3-compatible"]]) {

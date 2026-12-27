@@ -16,6 +16,13 @@ const inspect = {
   description: "Check a pinned revision before fetching.",
 }
 const next = (name: string, result: unknown) => {
+  if (name === "purge")
+    return [
+      {
+        command: "ratbox --config <server> audit --verify",
+        description: "Check originals and unfinished purges.",
+      },
+    ]
   if (Predicate.hasProperty(result, "ref") && Schema.is(Ref)(result.ref)) {
     const ref = { value: result.ref, description: "Exact revision" }
     if (name === "get")

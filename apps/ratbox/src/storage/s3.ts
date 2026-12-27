@@ -6,10 +6,13 @@ import {
   CompleteMultipartUploadCommand,
   CreateBucketCommand,
   CreateMultipartUploadCommand,
+  DeleteObjectCommand,
+  GetBucketVersioningCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
+  ListObjectVersionsCommand,
   ListMultipartUploadsCommand,
   ListPartsCommand,
   PutObjectCommand,
@@ -119,6 +122,51 @@ function s3Adapter(client: S3Client, config: NetworkStore): ObjectAdapter {
         throw error
       }
     },
+    async remove(key) {
+      // Suspended buckets can still contain previous versions. A delete
+      // marker or a 404 on HEAD alone is not proof of removal.
+      // Only the fixed R2 endpoint has no versioning API. Never infer that
+      // a configurable endpoint is unversioned from a failed request.
+      if (config.adapter !== "r2") {
+        const versioning = await client.send(new GetBucketVersioningCommand({ Bucket })).catch(() => {
+          throw fail(
+            "StoreUnavailable",
+            "Cannot check bucket versioning. Check storage and s3:GetBucketVersioning permission.",
+          )
+        })
+        if (versioning.Status !== undefined) {
+          const retained = () =>
+            fail(
+              "Configuration",
+              "Bucket versioning is enabled or suspended. Have the storage operator remove every version and marker, then allow ListBucketVersions for verification.",
+            )
+          const versions = await client
+            .send(
+              new ListObjectVersionsCommand({
+                Bucket,
+                Prefix: object(key).Key,
+                MaxKeys: 1,
+              }),
+            )
+            .catch(() => {
+              throw retained()
+            })
+          if (versions.IsTruncated !== false || versions.Versions?.length || versions.DeleteMarkers?.length)
+            throw retained()
+          return
+        }
+      }
+      const result = await client.send(new DeleteObjectCommand(object(key))).catch((cause: unknown) => {
+        if (cause instanceof S3ServiceException && cause.$metadata.httpStatusCode === 403)
+          throw fail("PermissionDenied", "Allow s3:DeleteObject on original keys for the purge operator.")
+        throw cause
+      })
+      if (result.DeleteMarker || result.VersionId)
+        throw fail(
+          "Configuration",
+          "The bucket retained a version. Check all object versions with the storage operator.",
+        )
+    },
     async begin(key) {
       const response = await client.send(
         new CreateMultipartUploadCommand({ ...object(key), ContentType: "application/octet-stream" }),
@@ -136,7 +184,16 @@ function s3Adapter(client: S3Client, config: NetworkStore): ObjectAdapter {
       }
     },
     async abort(key, uploadId) {
-      await client.send(new AbortMultipartUploadCommand({ ...object(key), UploadId: uploadId }))
+      await client
+        .send(new AbortMultipartUploadCommand({ ...object(key), UploadId: uploadId }))
+        .catch((cause: unknown) => {
+          if (cause instanceof S3ServiceException && cause.$metadata.httpStatusCode === 403)
+            throw fail(
+              "PermissionDenied",
+              "Allow s3:AbortMultipartUpload on original keys for the purge operator.",
+            )
+          throw cause
+        })
     },
     async part(key, uploadId, n, body) {
       const data = { ...object(key), Body: body, ContentLength: body.length }

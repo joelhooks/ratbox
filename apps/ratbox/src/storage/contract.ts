@@ -30,6 +30,7 @@ export interface ObjectAdapter {
   readonly check: () => Promise<void>
   readonly empty: () => Promise<boolean>
   readonly exists: (key: string) => Promise<boolean>
+  readonly remove: (key: string) => Promise<void>
   readonly begin: (key: string) => Promise<string>
   readonly active: (key: string, uploadId: string) => Promise<boolean>
   readonly abort: (key: string, uploadId: string) => Promise<void>
@@ -91,6 +92,18 @@ export function fromAdapter(name: string, target: readonly string[], adapter: Ob
     initialize: Effect.fn("ObjectStore.initialize")(() => io(adapter.initialize)),
     check: Effect.fn("ObjectStore.check")(() => io(adapter.check)),
     empty: Effect.fn("ObjectStore.empty")(() => io(adapter.empty)),
+    remove: Effect.fn("ObjectStore.remove")((key: string) =>
+      forKey(key, async () => {
+        await adapter.remove(key)
+        // Finish listing before mutation so pagination cannot skip a session.
+        const sessions: string[] = []
+        for await (const item of adapter.multipart()) if (item.key === key) sessions.push(item.uploadId)
+        for (const id of sessions) await adapter.abort(key, id)
+        if (await adapter.exists(key)) throw fail("StoreUnavailable", "The original still exists.")
+        for await (const item of adapter.multipart())
+          if (item.key === key) throw fail("StoreUnavailable", "An unfinished upload still exists.")
+      }),
+    ),
     exists: Effect.fn("ObjectStore.exists")((key: string) => forKey(key, () => adapter.exists(key))),
     begin: Effect.fn("ObjectStore.begin")((key: string) => forKey(key, () => adapter.begin(key))),
     active: Effect.fn("ObjectStore.active")((key: string, id: string) =>

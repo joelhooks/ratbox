@@ -26,6 +26,7 @@ const memory = () => {
     check: unsupported,
     empty: unsupported,
     abort: unsupported,
+    remove: unsupported,
     complete: unsupported,
     keys: async function* () {
       yield* files.keys()

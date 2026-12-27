@@ -16,7 +16,7 @@ import { Clock, Context, Effect, Layer, RcMap, Schema, Semaphore } from "effect"
 import { SecureRandom } from "effect/crypto/SecureRandom"
 import { Journal } from "./journal.ts"
 import { Access } from "./auth.ts"
-import { fail, invalid, unavailable } from "./errors.ts"
+import { fail, invalid, purged, unavailable } from "./errors.ts"
 import { digest, ObjectStore } from "./storage/contract.ts"
 
 export const Ticket = Schema.Struct({
@@ -77,8 +77,11 @@ const makeTransfers = Effect.gen(function* () {
     return yield* withUpload(
       ticket,
       Effect.gen(function* () {
+        // Block the actor/request pair before Reserve can persist even a changed intent.
+        if (yield* journal.retired(ticket)) return yield* purged()
         for (const source of new Set([...intent.from, ...(intent.replace ? [intent.replace] : [])])) {
-          if (!(yield* journal.revision(source))) return yield* unavailable()
+          if (!(yield* journal.revision(source)) && !(yield* journal.purged(source)))
+            return yield* unavailable()
         }
         const accepted = yield* uploads
           .send(ticket, new Reserve({ reservation: proposed }), {

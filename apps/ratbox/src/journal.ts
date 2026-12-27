@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Schema } from "effect"
 import type { Receipt } from "@ratbox/domain"
-import { Database, revision, transaction, workload } from "./database.ts"
+import { Database, isPurged, revision, transaction, workload } from "./database.ts"
 
 interface SavedPart {
   readonly part: number
@@ -15,6 +15,8 @@ export class Journal extends Context.Service<
     readonly revision: (
       ref: string,
     ) => Effect.Effect<{ readonly key: string; readonly receipt: Receipt } | undefined>
+    readonly purged: (ref: string) => Effect.Effect<boolean>
+    readonly retired: (ticket: string) => Effect.Effect<boolean>
     readonly workload: () => Effect.Effect<{
       readonly revisions: number
       readonly pending: number
@@ -48,6 +50,9 @@ export const journalLayer = Layer.effect(
     }
     return Journal.of({
       revision: Effect.fn("Journal.revision")((ref) => Effect.sync(() => revision(db, ref))),
+      purged: (ref) => Effect.sync(() => isPurged(db, ref)),
+      retired: (ticket) =>
+        Effect.sync(() => !!db.prepare("SELECT 1 FROM tombstones WHERE ticket=?").get(ticket)),
       workload: Effect.fn("Journal.workload")(() => Effect.sync(() => workload(db))),
       session: Effect.fn("Journal.session")((key, id) =>
         Effect.sync(() => {

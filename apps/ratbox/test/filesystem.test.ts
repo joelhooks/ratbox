@@ -158,7 +158,7 @@ it.effect("refuses a mismatched legacy ledger before applying the schema upgrade
     const filename = join(root, "legacy.sqlite")
     const db = openDatabase(filename)
     try {
-      db.exec("DROP TABLE sessions; DROP TABLE storage; PRAGMA user_version=2")
+      db.exec("DROP TABLE tombstones; DROP TABLE sessions; DROP TABLE storage; PRAGMA user_version=2")
       const receipt = {
         actor: "did:web:test",
         name: "notes.md",
@@ -191,6 +191,6 @@ it.effect("refuses a mismatched legacy ledger before applying the schema upgrade
     const upgraded = yield* Database.use((db) =>
       Effect.sync(() => db.prepare("PRAGMA user_version").get()?.user_version),
     ).pipe(Effect.provide(layer))
-    expect(upgraded).toBe(3)
+    expect(upgraded).toBe(4)
   }),
 )

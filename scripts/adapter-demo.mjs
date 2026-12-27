@@ -135,6 +135,10 @@ try {
   assert.deepEqual(discovery.adapters, ["filesystem", "seaweedfs", "s3", "r2", "s3-compatible"])
   console.log("Available storage adapters", discovery.adapters.join(", "))
   let remote
+  const writer = {
+    accessKeyId: randomBytes(12).toString("hex"),
+    secretAccessKey: randomBytes(24).toString("hex"),
+  }
   if (withWeed) {
     await mkdir(join(dir, "data"))
     edge = await storageProxy(port + 6, port + 1, dir)
@@ -145,6 +149,11 @@ try {
           name: "local",
           credentials: [{ accessKey: access, secretKey: secret }],
           actions: ["Admin", "Read", "Write", "List"],
+        },
+        {
+          name: "writer",
+          credentials: [{ accessKey: writer.accessKeyId, secretKey: writer.secretAccessKey }],
+          actions: ["Read", "Write", "List"].map((action) => action + ":" + bucket),
         },
       ],
     })
@@ -417,7 +426,43 @@ try {
     assert.equal(hit.hits[0]?.ref, pdf.ref)
     assert.equal(hit.hits[0]?.page, 2)
   }
+  const marker = "woodpeckermarker"
+  const note = "bluejaymarker.txt"
+  await writeFile(join(dir, note), marker)
+  const saveNote = ["put", note, "--request-id", "retire-note"]
+  const target = await client("capture", ...saveNote)
+  assert.equal((await client("studio", "find", "--query", marker)).hits[0].ref, target.ref)
+  const operator = join(dir, "operator.json")
+  await save(operator, {
+    ...serverConfig,
+    store: initialAdapter === "seaweedfs" ? { ...remote, ...writer } : store,
+  })
+  await fails(command(operator, "purge", target.link), "InvalidInput")
+  await fails(command(operator, "purge", target.ref, "--reason", "anything"), "InvalidInput")
+  await fails(command(operator, "purge", target.ref, first.ref), "InvalidInput")
+  await fails(command(operator, "purge", target.ref), "LedgerBusy")
+  await stop(server, "SIGKILL")
+  const ledger = join(dir, serverConfig.database)
+  const wal = await readFile(ledger + "-wal")
+  for (const value of [marker, note]) assert.ok(wal.includes(value))
+  const retired = await command(operator, "purge", target.ref, "--reason", "mistake")
+  assert.equal(retired.status, "purged")
+  for (const suffix of ["", "-wal", "-shm"]) {
+    if (!existsSync(ledger + suffix)) continue
+    const data = await readFile(ledger + suffix)
+    if (suffix === "-wal") assert.equal(data.length, 0)
+    for (const value of [marker, note, target.sha256]) assert.ok(!data.includes(value))
+  }
+  assert.equal((await command(operator, "purge", target.ref)).status, "already-purged")
+  await start()
+  await fails(client("studio", "inspect", "--ref", target.ref), "Purged")
+  await fails(client("studio", "get", "--ref", target.ref, "--to", "absent.txt"), "Purged")
+  await fails(client("capture", ...saveNote), "Purged")
+  assert.equal((await client("studio", "find", "--query", marker)).hits.length, 0)
+  console.log("Verified offline purge, WAL cleanup and typed refusal after restart")
   const report = await command(config, "audit", "--verify")
+  assert.equal(report.purged, 1)
+  assert.equal(report.unfinishedPurges, 0)
   assert.equal(report.missing, 0)
   assert.equal(report.verified, report.recorded)
   const missingDB = join(dir, "missing-database.json")

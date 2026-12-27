@@ -9,6 +9,9 @@ export const codes = {
   Unauthorized: 401,
   PermissionDenied: 403,
   NotFound: 404,
+  Purged: 410,
+  LedgerBusy: 409,
+  PurgeIncomplete: 503,
   RequestConflict: 409,
   StaleRevision: 409,
   Incomplete: 409,
@@ -45,6 +48,9 @@ export function fail(code: Code, detail: string) {
 export function asFailure(error: unknown) {
   return Schema.is(Failure)(error) ? error : fail("InternalError", "Ratbox could not complete the operation.")
 }
+export function purged() {
+  return fail("Purged", "This revision was purged. Use a new request ID for a new upload.")
+}
 export function unavailable() {
   return fail("NotFound", "The requested item is unavailable.")
 }
@@ -53,6 +59,7 @@ export function networkFailure() {
 }
 export function readFailure(error: unknown) {
   if (Schema.is(Failure)(error)) return error
+  if (Predicate.isTagged(error, "Purged")) return purged()
   if (Predicate.isTagged(error, "NotFound")) return unavailable()
   if (Predicate.isTagged(error, "IndexUnavailable"))
     return fail("IndexUnavailable", "Search is unavailable. Retry later or use an exact reference.")
