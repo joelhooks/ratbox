@@ -96,18 +96,21 @@ export const purge = (config: ServerConfig, ref: string, reason: Reason) =>
         },
         catch: ledgerFailure,
       })
-      yield* store
-        .remove(ticket)
-        .pipe(
-          Effect.mapError((error) =>
-            fail(
-              "PurgeIncomplete",
-              "Revision blocked. Treat stored bytes and multipart uploads as still present. " +
-                error.detail +
-                " Rerun purge with the same ref.",
-            ),
+    }
+    // A volume restore can bring back bytes without changing the ledger.
+    yield* store
+      .remove(ticket)
+      .pipe(
+        Effect.mapError((error) =>
+          fail(
+            "PurgeIncomplete",
+            "Revision blocked. Treat stored bytes and multipart uploads as still present. " +
+              error.detail +
+              " Rerun purge with the same ref.",
           ),
-        )
+        ),
+      )
+    if (state === "pending") {
       yield* Effect.try({
         try: () => db.prepare("UPDATE tombstones SET state='complete' WHERE ref=?").run(ref),
         catch: () =>

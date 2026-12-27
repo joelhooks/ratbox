@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { expect, it } from "@effect/vitest"
 import { AgentApi, type Intent } from "@ratbox/domain"
 import { Effect, Layer } from "effect"
+import { TestClock } from "effect/testing"
 import { vi } from "vitest"
 import { newIdentity, publicGrant, type ServerConfig } from "../src/config.ts"
 import { openDatabase, rebuild } from "../src/database.ts"
@@ -232,6 +233,37 @@ it.effect(
         Effect.provide(app),
       )
       expect(replacement.ref).toBe(ref.replace("@1", "@2"))
+    }),
+)
+
+it.effect(
+  "a repeated purge removes bytes restored under a completed ticket without changing the tombstone",
+  () =>
+    Effect.gen(function* () {
+      const { save, app, erase, storage, root, database, report } = yield* fixture
+      const { ref, ticket } = yield* save("restored", body).pipe(Effect.provide(app))
+      const first = yield* erase(ref)
+      const store = yield* ObjectStore.pipe(Effect.provide(storage))
+      yield* store.part(ticket, null, 1, body)
+      expect(yield* report()).toMatchObject({ purged: 0, unfinishedPurges: 1, unfinishedRefs: [ref] })
+      yield* TestClock.adjust("1 minute")
+      expect(yield* erase(ref)).toEqual({ ...first, status: "already-purged" })
+      expect(yield* store.exists(ticket)).toBe(false)
+      expect(yield* report(true)).toMatchObject({
+        purged: 1,
+        unfinishedPurges: 0,
+        unfinishedRefs: [],
+        unknown: 0,
+        missing: 0,
+      })
+      sql(database, (db) => {
+        expect(db.prepare("SELECT stamp,operator FROM tombstones WHERE ref=?").get(ref)).toEqual({
+          stamp: first.stamp,
+          operator: first.operator,
+        })
+      })
+      renameSync(root, root + "-offline")
+      expect((yield* Effect.flip(erase(ref))).code).toBe("PurgeIncomplete")
     }),
 )
 
