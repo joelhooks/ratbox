@@ -53,6 +53,20 @@ function entries(db: DatabaseSync): readonly Entry[] {
   if (new Set(objects.map((o) => o.key)).size !== objects.length) throw bad()
   return objects
 }
+// Audit and backup also open pre-v4 ledgers read-only.
+function tombstones(db: DatabaseSync) {
+  const retired = new Map<string, string>()
+  const unfinished = new Set<string>()
+  if (db.prepare("PRAGMA user_version").get()?.user_version === 4) {
+    for (const row of db.prepare("SELECT ticket,ref,state FROM tombstones").all()) {
+      const ref = decode(Ref, row.ref)
+      retired.set(decode(Hash, row.ticket), ref)
+      if (row.state !== "complete") unfinished.add(ref)
+    }
+  }
+  return { retired, unfinished }
+}
+
 const checksum = async (file: string) => {
   const hash = createHash("sha256")
   for await (const chunk of stream(file)) hash.update(chunk)
@@ -100,6 +114,14 @@ const sourceDatabase = Effect.fn("Maintenance.source")(function* (path: string, 
 export const audit = Effect.fn("Maintenance.audit")(function* (config: ServerConfig, verify: boolean) {
   const store = yield* ObjectStore
   const db = yield* sourceDatabase(config.database, store.binding)
+  const { retired, unfinished } = yield* attempt(() => tombstones(db))
+  const inventoryFailure = (error: Failure) =>
+    unfinished.size
+      ? fail(
+          "PurgeIncomplete",
+          unfinished.size + " unfinished purge(s). Restore storage and rerun purge. " + error.detail,
+        )
+      : error
   const objects = yield* attempt(() => entries(db))
   const committed = new Map(objects.map((entry) => [entry.key, entry]))
   const pending = db.prepare("SELECT 1 FROM heads WHERE kind='Upload' AND id=?")
@@ -110,22 +132,39 @@ export const audit = Effect.fn("Maintenance.audit")(function* (config: ServerCon
   yield* Stream.runForEach(store.keys, (key) =>
     Effect.sync(() => {
       if (committed.delete(key)) return
+      const ref = retired.get(key)
+      if (ref) {
+        unfinished.add(ref)
+        return
+      }
       if (pending.get(key)) reserved++
       else unknown++
       if (unmatched.length < 20 && Schema.is(Hash)(key)) unmatched.push(key)
     }),
-  )
-  const multipart = yield* Stream.runCount(store.multipart)
+  ).pipe(Effect.mapError(inventoryFailure))
+  const multipart = yield* Stream.runCount(
+    store.multipart.pipe(
+      Stream.tap(({ key }) =>
+        Effect.sync(() => {
+          const ref = retired.get(key)
+          if (ref) unfinished.add(ref)
+        }),
+      ),
+    ),
+  ).pipe(Effect.mapError(inventoryFailure))
   if (verify)
     for (const entry of objects) {
       if (!committed.has(entry.key)) {
-        yield* store.verify({ key: entry.key, intent: entry })
+        yield* store.verify({ key: entry.key, intent: entry }).pipe(Effect.mapError(inventoryFailure))
         verified++
       }
     }
   return {
     adapter: store.name,
     ...workload(db),
+    purged: retired.size - unfinished.size,
+    unfinishedPurges: unfinished.size,
+    unfinishedRefs: [...unfinished].slice(0, 20),
     recorded: objects.length,
     verified,
     missing: committed.size,
@@ -143,6 +182,8 @@ const copyDatabase = Effect.fn("Maintenance.copyDatabase")(function* (
   binding: string,
 ) {
   const source = yield* sourceDatabase(path, binding)
+  if (yield* attempt(() => tombstones(source).unfinished.size > 0))
+    return yield* fail("PurgeIncomplete", "Finish pending purges before taking a snapshot.")
   yield* io(() => backup(source, target))
   const copy = yield* sourceDatabase(target, binding)
   return yield* attempt(() => entries(copy))

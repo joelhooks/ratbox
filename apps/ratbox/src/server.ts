@@ -5,7 +5,7 @@ import { Cause, Context, Effect, Layer, Queue, Scope, Semaphore } from "effect"
 import { HttpEffect } from "effect/http"
 import { Access, type Operation } from "./auth.ts"
 import type { ServerConfig } from "./config.ts"
-import { asFailure, decode, fail, invalid, unavailable } from "./errors.ts"
+import { asFailure, decode, fail, invalid, purged, unavailable } from "./errors.ts"
 import { Journal } from "./journal.ts"
 import { ProjectionQueue } from "./platform.ts"
 import { runtime } from "./runtime.ts"
@@ -58,7 +58,7 @@ const makeHandler = Effect.fn("Http.routes")(function* (
     ref: string,
   ) {
     const entry = yield* journal.revision(ref)
-    if (!entry) return yield* unavailable()
+    if (!entry) return yield* (yield* journal.purged(ref)) ? purged() : unavailable()
     const { bytes, sha256 } = entry.receipt
     const range = req.headers.range === undefined ? undefined : byteRange(req.headers.range, bytes)
     if (req.headers.range !== undefined && !range) {

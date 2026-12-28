@@ -21,7 +21,7 @@ export function openDatabase(filename: string) {
 
 function initializeDatabase(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3)
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4)
     throw new Error("Unsupported Ratbox database version")
   if (version === 0 && db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get())
     throw new Error("Expected a dedicated empty database")
@@ -80,7 +80,7 @@ function initializeDatabase(db: DatabaseSync) {
     `),
     )
   }
-  if (version !== 3) {
+  if (version !== 3 && version !== 4) {
     transaction(db, () =>
       db.exec(`
       CREATE TABLE storage (singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding TEXT NOT NULL) STRICT;
@@ -94,6 +94,19 @@ function initializeDatabase(db: DatabaseSync) {
               AND seq=json_extract(heads.state,'$.reservation.base')+1
           );
       PRAGMA user_version=3;
+    `),
+    )
+  }
+  if (version !== 4) {
+    transaction(db, () =>
+      db.exec(`
+      CREATE TABLE tombstones (
+        ref TEXT PRIMARY KEY, ticket TEXT UNIQUE NOT NULL,
+        stamp INTEGER NOT NULL, operator TEXT NOT NULL,
+        reason TEXT CHECK(reason IN ('mistake','request','policy')),
+        state TEXT NOT NULL CHECK(state IN ('pending','complete'))
+      ) STRICT;
+      PRAGMA user_version=4;
     `),
     )
   }
@@ -133,6 +146,10 @@ export function revision(db: DatabaseSync, ref: string) {
   return { position: row.position, ...event }
 }
 
+export function isPurged(db: DatabaseSync, ref: string) {
+  return !!db.prepare("SELECT 1 FROM tombstones WHERE ref=?").get(ref)
+}
+
 export function rebuild(db: DatabaseSync) {
   transaction(db, () =>
     db.exec(`
@@ -167,7 +184,7 @@ export function bindStore(db: DatabaseSync, binding: string) {
 
 const databaseFailure = () => fail("Configuration", "Check the Ratbox database path, format and permissions.")
 
-export const databaseLayer = (path: string) =>
+export const databaseLayer = (path: string, mode: "normal" | "exclusive" = "normal") =>
   Layer.effect(
     Database,
     Effect.gen(function* () {
@@ -176,11 +193,28 @@ export const databaseLayer = (path: string) =>
         try: () => !existsSync(path) || statSync(path).size === 0,
         catch: databaseFailure,
       })
+      if (fresh && mode === "exclusive") return yield* databaseFailure()
       if (fresh && !(yield* store.empty())) return yield* storeConflict()
       const db = yield* Effect.acquireRelease(
-        Effect.try({ try: () => new DatabaseSync(path, { timeout: 5000 }), catch: databaseFailure }),
+        Effect.try({
+          try: () => new DatabaseSync(path, { timeout: mode === "exclusive" ? 0 : 5000 }),
+          catch: databaseFailure,
+        }),
         (db) => Effect.sync(() => db.close()),
       )
+      // Set this before the first WAL access. Even an idle service holds a shared
+      // lock. EXCLUSIVE retains the file lock across commits until db.close().
+      if (mode === "exclusive")
+        yield* Effect.try({
+          try: () => db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT"),
+          catch: (cause) =>
+            cause instanceof Error && "errcode" in cause && cause.errcode === 5
+              ? fail(
+                  "LedgerBusy",
+                  "Purge unfinished: ledger locked; the ledger copy may still be present. Stop the service, close other readers and rerun purge.",
+                )
+              : databaseFailure(),
+        })
       const bound = yield* Effect.try({ try: () => checkBinding(db, store.binding), catch: asFailure })
       // Check an old, unbound ledger before making any schema changes. A bound
       // ledger can always serve existing metadata while the provider is offline.

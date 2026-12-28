@@ -77,6 +77,8 @@ ratbox put ./Revised.pdf --replace "$ref" --request-id research-025
 
 The old reference still identifies the original bytes. A concurrent replacement against the same base returns `StaleRevision`. Choose the next base deliberately. To cite multiple sources, repeat `--from` with each pinned reference.
 
+Only the service operator can [purge one revision](OPERATIONS.md#purge-one-revision), with the service stopped. `inspect` and `get` then return `Purged`, search omits that revision and the original upload request ID cannot be reused. Other revisions and files that cite the purged ref remain available.
+
 ### Agent contract
 
 - **Save.** A successful receipt includes the reference, SHA-256, length, name, media type, actor, space, creation time and sources. Choose a stable request ID before uploading. Retrying the same intent as the same agent returns the original receipt. Changing the name, content, media type, expected revision or sources requires a new ID. If omitted, the client generates an ID and returns it on success or transfer failure. A process killed before it can reply cannot tell you its generated ID.

@@ -7,12 +7,13 @@ import {
   NotFound,
   pinnedRef,
   type Published,
+  Purged,
   Ref,
   Results,
   type Search,
 } from "@ratbox/domain"
 import { Effect, Layer, Schema } from "effect"
-import { Database, revision, transaction } from "./database.ts"
+import { Database, isPurged, revision, transaction } from "./database.ts"
 import { Extractor } from "./extract.ts"
 
 const decodeInspect = Schema.decodeUnknownSync(Inspection)
@@ -118,7 +119,7 @@ export const catalogLayer = (endpoint?: string) =>
             try: () => inspect(db, ref),
             catch: () => new IndexUnavailable(),
           })
-          if (!entry) return yield* new NotFound()
+          if (!entry) return yield* isPurged(db, ref) ? new Purged() : new NotFound()
           return entry
         }),
         find: Effect.fn("Catalog.find")(function* (input) {

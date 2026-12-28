@@ -7,12 +7,13 @@ export * from "./aggregates.ts"
 export * from "./values.ts"
 
 export class NotFound extends Domain.Rejection("NotFound", {}) {}
+export class Purged extends Domain.Rejection("Purged", {}) {}
 export class IndexUnavailable extends Domain.Rejection("IndexUnavailable", {}) {}
 
 export class Catalog extends Context.Service<
   Catalog,
   {
-    readonly inspect: (ref: string) => Effect.Effect<Inspection, NotFound | IndexUnavailable>
+    readonly inspect: (ref: string) => Effect.Effect<Inspection, NotFound | Purged | IndexUnavailable>
     readonly find: (search: Search) => Effect.Effect<Results, IndexUnavailable>
     readonly index: (event: Published) => Effect.Effect<void>
   }
@@ -40,7 +41,7 @@ export class Inspect extends Domain.Query(
   {
     input: InspectInput.fields,
     success: Inspection,
-    rejects: [NotFound, IndexUnavailable],
+    rejects: [NotFound, Purged, IndexUnavailable],
   },
   {
     description:

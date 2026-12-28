@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 import * as Domain from "@alchemy.run/domain"
 import * as DomainCli from "@alchemy.run/domain/Cli"
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
-import { AgentApi, exposed, Hash } from "@ratbox/domain"
+import { AgentApi, exposed, Hash, Ref } from "@ratbox/domain"
 import { Cause, Config, Console, Effect, Layer, Logger, Option } from "effect"
 import { Argument, CliOutput, Command, Flag } from "effect/cli"
 import { FetchHttpClient } from "effect/http"
@@ -21,6 +21,7 @@ import { ObjectStore } from "./storage/contract.ts"
 import { adapterNames, examples } from "./storage/config.ts"
 import { audit, snapshot, restore } from "./maintenance.ts"
 import { serve } from "./server.ts"
+import { purge, reasons } from "./purge.ts"
 
 process.umask(0o077)
 const { version } = metadata
@@ -197,6 +198,16 @@ const program = Effect.gen(function* () {
       "Report missing, unpublished and unknown objects. --verify reads all committed bytes.",
     ),
   )
+  const erase = Command.make(
+    "purge",
+    { ref: Argument.String("ref"), reason: Flag.Literals("reason", reasons).pipe(Flag.optional) },
+    ({ ref, reason }) =>
+      operator((config) =>
+        attempt(() => decode(Ref, ref)).pipe(
+          Effect.flatMap((pinned) => purge(config, pinned, Option.getOrNull(reason))),
+        ),
+      ),
+  ).pipe(Command.withDescription("Permanently remove one pinned revision. Stop the service first."))
   const save = Command.make("snapshot", { to: Flag.String("to") }, ({ to }) =>
     operator((config) => snapshot(config, resolve(to))),
   ).pipe(
@@ -267,6 +278,7 @@ const program = Effect.gen(function* () {
     adapters,
     initialize,
     reindex,
+    erase,
     reconcile,
     save,
     recover,

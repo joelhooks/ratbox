@@ -83,8 +83,13 @@ function filesystemAdapter(root: string): ObjectAdapter {
   const object = (key: string) => join(originals, key)
   // Closed and synced before publication. Hard links make originals create-only,
   // even when another process completes the same key first.
-  async function publish(path: string, replacePart: boolean, write: (out: FileHandle) => Promise<void>) {
-    const temp = join(uploads, ".partial-" + randomUUID())
+  async function publish(
+    key: string,
+    path: string,
+    replacePart: boolean,
+    write: (out: FileHandle) => Promise<void>,
+  ) {
+    const temp = join(uploads, ".partial-" + key + "-" + randomUUID())
     const out = await open(temp, "wx", 0o600)
     try {
       await write(out)
@@ -135,6 +140,29 @@ function filesystemAdapter(root: string): ObjectAdapter {
         throw error
       }
     },
+    async remove(key) {
+      await check()
+      const path = object(key)
+      const original = await lstat(path).catch((cause: unknown) => {
+        if (!missing(cause)) throw cause
+      })
+      if (original && (!original.isFile() || !privatePath(original))) throw unsafe()
+      // A crash after link() can leave a second name for the original. Older
+      // staging names had no key; only remove those sharing this exact inode.
+      for await (const entry of await opendir(uploads)) {
+        if (!entry.isFile() || !entry.name.startsWith(".partial-")) continue
+        const temp = join(uploads, entry.name)
+        const stat = await lstat(temp)
+        if (
+          entry.name.startsWith(".partial-" + key + "-") ||
+          (original && stat.ino === original.ino && stat.dev === original.dev)
+        )
+          await unlink(temp)
+      }
+      await directory(uploads, true)
+      if (original) await unlink(path)
+      await directory(originals, true)
+    },
     async begin(key) {
       await check()
       const id = randomBytes(16).toString("hex")
@@ -158,14 +186,14 @@ function filesystemAdapter(root: string): ObjectAdapter {
       await check()
       const path = id === null ? object(key) : join(session(key, id), String(n))
       if (id !== null) await directory(dirname(path))
-      await publish(path, id !== null, (out) => out.writeFile(body))
+      await publish(key, path, id !== null, (out) => out.writeFile(body))
       return digest(body)
     },
     async complete(key, id, tags) {
       await check()
       const dir = session(key, id)
       await directory(dir)
-      await publish(object(key), false, async (out) => {
+      await publish(key, object(key), false, async (out) => {
         for (const [i, tag] of tags.entries()) {
           const bytes = await readBounded(join(dir, String(i + 1)), PartBytes)
           if (digest(bytes) !== tag) throw fail("Integrity", "Staged part did not match its receipt.")
